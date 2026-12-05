@@ -227,6 +227,49 @@ Otherwise the run raises `ArithmeticError`. Distributions, purchases, sales,
 pension payments, lump sums and non-concessional contributions are internal
 transfers between the person's accounts.
 
+## Quiet days and shared days before retirement
+
+[ADR 0062](../decisions/0062-skip-quiet-days-and-branch-at-retirement.md). These change how long a run takes and no
+figure in it.
+
+**Quiet days.** Most calendar days have no event: in a 50-year run of the invented default plan, 2,168 of 18,263
+days had one. Before the loop the ledger marks every day on which something is scheduled: the first day, 1 July
+2027, each 30 June, the first day of each month, paydays, Age Pension paydays, loan repayment days, the last
+observation of each quarter, rebalancing days, dated non-concessional contributions, the day of moving in, the
+pension's first day and each month-end after it, and each month-end when there is a loan, a home or an investment
+property. A day is *quiet* when:
+
+- it is not marked;
+- no super contribution arrives on it; and
+- if it is an observation day, nothing is waiting for an observation (spending, the home's or property's costs,
+  rent, a loan repayment or a scheduled saving), no assessed tax has fallen due, and cash after the day's interest
+  is not above the buffer while spare cash is being invested.
+
+On a quiet day the ledger runs only the statements the full day would have run, in the same order: interest
+accrues on each loan, interest is credited to cash, the day's returns multiply the prices, the three accounts are
+valued and the wealth totals are written. On a quiet day without an observation the account values are those of
+the last day that valued them, since no price or holding has changed. The reconciliation above is not evaluated on
+a quiet day, where its two sides are the same sum. A day treated as busy when it could have been quiet costs time
+only, because the full day's code is unchanged. `_run(..., every_day=True)` runs the full day's code on every day,
+and a test compares its whole output with the normal run.
+
+**Rows.** The daily frame is built from one list per column, filled by position, in place of a named row per day.
+
+**Shared days before retirement.** `run_ledger_branches(path, scenarios, rules_by_year)` takes scenarios that
+differ only in their spending rule. A spending rule is first used on the retirement date, so the first scenario
+runs in full and the ledger's whole state at the start of that date is kept; every other scenario continues from a
+copy of it. Each result equals that scenario's own `run_ledger`. When the retirement date is the first day or
+outside the run, each scenario runs in full. The planner uses it for the strategies compared on one market draw
+([plan-and-app.md](plan-and-app.md)).
+
+**Checking that nothing changed.** `scripts/ledger_reference.py write FILE` records a fingerprint (a SHA-256 of the
+exact bytes of each numeric column and of the text of every other value) of each ledger's daily frame, event log,
+yearly records and outstanding items, and of each path summary, for a set of invented plans that between them use
+every part of the ledger, for any plan files given, and for every ledger and summary the test suite calculates.
+`check FILE` runs them again and names each part that differs. It also runs each plan's strategies through
+`run_ledger_branches` and reports any that differs from its own full run. Use it before and after any change that
+is meant to leave results as they are.
+
 ## Defaults and their status
 
 | Convention | Default | Status |
@@ -306,6 +349,16 @@ outputs on 48 fixed 40-year paths were bit-for-bit identical before and
 after. Valuations still add holdings left to right: Python's built-in
 `sum()` compensates float rounding from 3.12, so it is avoided where it
 would change results.
+
+Since [ADR 0062](../decisions/0062-skip-quiet-days-and-branch-at-retirement.md) the ranking itself runs on arrays.
+The ledger keeps, beside the list of parcels, arrays of each parcel's asset, units, cost base, acquisition date,
+12-month anniversary, quarter number and value at the reform, in the list's order; purchases are appended and each
+sale reorders them with the list. A sale computes every parcel's `k` in one array calculation, each element going
+through the operations above in the same order, and sorts by `k` then acquisition date with a stable sort, so
+parcels equal in both keep their order. The parcels remain the record: the proceeds, cost and gains of each parcel
+sold are calculated from the parcel as before, and units by asset are totalled in the order the loop added them. A
+plan that invests a little spare cash on most observation days holds about a thousand parcels late in a 50-year
+run, and ranking them one at a time took 60% to 75% of such a ledger's time.
 
 ## Limitations
 

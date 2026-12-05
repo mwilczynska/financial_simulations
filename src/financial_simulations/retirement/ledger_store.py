@@ -22,8 +22,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from financial_simulations.retirement.ledger import LedgerResult, run_ledger
-from financial_simulations.retirement.plan import build_inputs
+from financial_simulations.retirement.ledger import LedgerResult
+from financial_simulations.retirement.paths import strategy_ledgers
 from financial_simulations.rules.au.parameters import UnsupportedRule
 from financial_simulations.rules.au.tax import TaxAssessment
 
@@ -151,13 +151,8 @@ def _store_chunk(plans, market, indices, paths, scratch):
     scratch = Path(scratch)
     out = []
     for path, rows in zip(paths, indices):
-        returns = market.path.returns[rows]
-        for plan in plans:
-            rule = plan["spending"]["rule"]
-            inputs, scenario, years, _ = build_inputs(plan, market=market, returns=returns)
-            try:
-                result = run_ledger(inputs, scenario, years)
-            except UnsupportedRule:
+        for rule, result in strategy_ledgers(plans, market, market.path.returns[rows]):
+            if isinstance(result, UnsupportedRule):
                 out.append((rule, path, None))
                 continue
             daily, events, record = ledger_parts(path, result)

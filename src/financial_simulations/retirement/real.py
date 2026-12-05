@@ -44,7 +44,8 @@ def stock_deflator(dates, start, cpi: float) -> np.ndarray:
 
 def flow_deflator(dates, start, cpi: float) -> np.ndarray:
     """Price step for money flowing on each date: whole financial years since the opening year."""
-    years = np.array([_fy_end(d) for d in pd.DatetimeIndex(dates)]) - _fy_end(pd.Timestamp(start))
+    index = pd.DatetimeIndex(dates)
+    years = np.asarray(index.year, dtype=np.int64) + np.asarray(index.month >= 7) - _fy_end(pd.Timestamp(start))
     return (1 + cpi) ** years
 
 

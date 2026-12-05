@@ -15,8 +15,8 @@ import sys
 import numpy as np
 import pandas as pd
 
-from financial_simulations.retirement.flows import account_flows, household_flows
-from financial_simulations.retirement.ledger import LedgerResult, run_ledger
+from financial_simulations.retirement.flows import account_flows, year_spans, yearly_flows
+from financial_simulations.retirement.ledger import LedgerResult, run_ledger_branches
 from financial_simulations.retirement.plan import build_inputs
 from financial_simulations.retirement.real import flow_deflator, real_daily, real_events, stock_deflator, year_deflator
 from financial_simulations.rules.au.parameters import UnsupportedRule
@@ -56,10 +56,6 @@ def largest_fall(daily) -> float:
     return float(min(falls.min(), 0.0)) if len(falls) else 0.0
 
 
-def _fy_start(day: date) -> date:
-    return date(day.year if day.month >= 7 else day.year - 1, 7, 1)
-
-
 def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
     """One path's outcome row, month-end account series and financial-year withdrawal rows.
 
@@ -72,28 +68,34 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
     step = lambda fy_ending: year_deflator(fy_ending, first, cpi)
     outside = daily["cash"] + daily["outside_investments"]
     totals = {name: daily[list(columns)].sum(axis=1) for name, columns in SERIES}
-    monthly = {name: series.resample("ME").last().to_numpy() for name, series in totals.items()}
+    # Each month's last day. The frame has a row for every calendar day, so this is the month-end resample.
+    months = daily.index.year * 12 + daily.index.month
+    month_ends = np.flatnonzero(np.r_[months[1:] != months[:-1], True])
+    monthly = {name: series.to_numpy()[month_ends] for name, series in totals.items()}
     shortfall_days = daily.index[daily["shortfall"] > 0]
     depleted = daily.index[(outside <= 1.0) & (dates > first)]
     flow_columns = ["spending_paid", "tax_paid", "division_296", "shortfall", "pension_payments", "lump_sums", "age_pension",
                     "mortgage_interest", "rent", "property_costs", "property_interest", "home_costs", "rent_paid"]
-    flows = daily[flow_columns].resample("YE-JUN").sum()
+    # Financial-year sums, grouped by the year each day falls in (pandas' compensated group sum, as a resample uses).
+    spans = year_spans(daily.index)
+    fy = np.repeat([year for year, _, _ in spans], [end - begin for _, begin, end in spans])
+    flows = daily[flow_columns].groupby(fy).sum().to_numpy()
     # Withdrawal rates use nominal flows over nominal wealth: today's-dollar flows are deflated in whole financial-year
     # steps but wealth by exact days, so their ratio would not be the nominal rate (review finding 14).
-    nominal_flows = nominal[flow_columns].resample("YE-JUN").sum()
+    nominal_flows = nominal[flow_columns].groupby(fy).sum().to_numpy()
+    total, spendable = daily["total"].to_numpy(), nominal["spendable"].to_numpy()
     rows = []
-    for end, values in flows.iterrows():
-        begin = _fy_start(end.date())
-        before = daily.index[dates < begin]
-        opening = float(daily["total"].iloc[0] if before.empty else daily["total"].loc[before[-1]])
+    for (year, first_row, _), real_sums, nominal_sums in zip(spans, flows, nominal_flows):
+        begin, values, n = date(year - 1, 7, 1), dict(zip(flow_columns, real_sums)), dict(zip(flow_columns, nominal_sums))
+        # Wealth on the day before the financial year, or on the first day when the plan starts inside it.
+        opening = float(total[first_row - 1] if first_row else total[0])
         # Withdrawal rates are over spendable wealth: an investment property's equity is never sold (ADR 0054).
-        opening_nominal = float(nominal["spendable"].iloc[0] if before.empty else nominal["spendable"].loc[before[-1]])
-        retired = begin >= retire and end.date() <= last
+        opening_nominal = float(spendable[first_row - 1] if first_row else spendable[0])
+        retired = begin >= retire and date(year, 6, 30) <= last
         # The draw on your own wealth: spending, tax (personal and Division 296), mortgage interest, the home's running
         # costs, rent paid for it, and an investment
         # property's interest and running costs, less the Age Pension and rent that paid part of them. Loan principal
         # repaid moves wealth from assets to a loan, so it is not a draw.
-        n = nominal_flows.loc[end]
         withdrawal = max(0.0, float(n["spending_paid"] + max(n["tax_paid"], 0.0) + n["division_296"]
                                     + n["mortgage_interest"] + n["home_costs"] + n["rent_paid"] + n["property_interest"]
                                     + n["property_costs"]
@@ -108,21 +110,20 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
                      "Property costs": float(values["property_costs"]),
                      "Investment loan interest": float(values["property_interest"]),
                      "Withdrawal rate": withdrawal / opening_nominal if retired and opening_nominal > 1 else np.nan})
-    # Each year's money in and out on this path, so the app can show medians across paths.
-    yearly = household_flows(daily, inflation=True)
-    household = yearly.pivot_table(index="FY ending", columns="Flow", values="AUD", aggfunc="sum")
-    totals = yearly.drop_duplicates("FY ending").set_index("FY ending")
-    net = totals["Net change"]
+    # The whole transfers table, although only one of its flows is used: pandas' grouped sum of that flow differs in
+    # the last bits when the table's other rows are left out (found under ADR 0062).
     moves = account_flows(daily, real_events(result.events, first, cpi))
     added = moves.loc[moves["Flow"] == "Savings invested"].groupby("FY ending")["AUD"].sum()
-    for row in rows:
-        year = row["FY ending"]
-        row.update({f"Flow: {flow}": float(household.loc[year, flow]) for flow in household.columns})
-        row["Net change in wealth"] = float(net.loc[year])
-        row["Wealth at start of year"] = float(totals.loc[year, "Opening"])
-        row["Wealth at end of year"] = float(totals.loc[year, "Closing"])
+    # Each year's money in and out on this path, so the app can show medians across paths.
+    for row, year in zip(rows, yearly_flows(daily, inflation=True)):
+        # In the flows' alphabetical order, the order of this row's columns since they came from a pivot table. Adding
+        # to zero turns a negative zero (an outflow of nothing) into zero, as the table's sum did.
+        row.update({f"Flow: {flow}": 0.0 + year["flows"][flow] for flow in sorted(year["flows"])})
+        row["Net change in wealth"] = year["Closing"] - year["Opening"]
+        row["Wealth at start of year"] = year["Opening"]
+        row["Wealth at end of year"] = year["Closing"]
         # A transfer from cash, not a change in total wealth, so it is kept apart from the flows above.
-        row["Added to outside investments"] = float(added.get(year, 0.0))
+        row["Added to outside investments"] = float(added.get(row["FY ending"], 0.0))
     retired_rates = [r["Withdrawal rate"] for r in rows if r["Full retired year"] and np.isfinite(r["Withdrawal rate"])]
     spending = _retirement_spending(result, nominal, rows, retire, first, cpi)
     at_retirement = daily.loc[dates <= retire, "total"]
@@ -236,6 +237,18 @@ def _retirement_spending(result, nominal, rows, retire, first, cpi):
             "Years below start": int(sum(v < 0.99 * start for v in retired))}
 
 
+def strategy_ledgers(plans, market, returns) -> list:
+    """Every strategy plan's daily ledger on one market draw, as ``(rule, result)`` pairs in the plans' order.
+
+    The plans differ only in their spending rule, so the days before retirement are calculated once
+    (``run_ledger_branches``, ADR 0062). ``result`` is the ``UnsupportedRule`` raised for a strategy the model cannot
+    calculate on this draw.
+    """
+    built = [build_inputs(plan, market=market, returns=returns) for plan in plans]
+    results = run_ledger_branches(built[0][0], [scenario for _, scenario, _, _ in built], built[0][2])
+    return [(plan["spending"]["rule"], result) for plan, result in zip(plans, results)]
+
+
 def _run_chunk(plans, market, indices, paths, retire, cpi):
     """Worker: run every strategy's ledger on several shared draws and keep only their summaries.
 
@@ -244,16 +257,11 @@ def _run_chunk(plans, market, indices, paths, retire, cpi):
     """
     out = []
     for path, rows in zip(paths, indices):
-        returns = market.path.returns[rows]
-        for plan in plans:
-            rule = plan["spending"]["rule"]
-            inputs, scenario, years, _ = build_inputs(plan, market=market, returns=returns)
-            try:
-                result = run_ledger(inputs, scenario, years)
-            except UnsupportedRule as exc:
-                out.append((rule, ({"Path": path, "Status": "unsupported", "Reason": str(exc)}, None, [])))
-                continue
-            out.append((rule, _summarise(path, result, retire, cpi)))
+        for rule, result in strategy_ledgers(plans, market, market.path.returns[rows]):
+            if isinstance(result, UnsupportedRule):
+                out.append((rule, ({"Path": path, "Status": "unsupported", "Reason": str(result)}, None, [])))
+            else:
+                out.append((rule, _summarise(path, result, retire, cpi)))
     return out
 
 

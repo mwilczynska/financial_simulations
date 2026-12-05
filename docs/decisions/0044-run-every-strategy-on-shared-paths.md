@@ -3,7 +3,9 @@
 Date: 2026-11-02.
 
 Status: accepted; implemented and tested. The comparison section and per-strategy tabs (stages 5 and 6 of the
-[strategy comparison plan](../strategy-comparison-plan.md)) are proposed and not implemented.
+[strategy comparison plan](../strategy-comparison-plan.md)) are proposed and not implemented. Since 5 December 2026
+the days before retirement are calculated once per path and shared by the strategies
+([ADR 0062](0062-skip-quiet-days-and-branch-at-retirement.md)), which the last consequence below had left undone.
 
 ## Context
 

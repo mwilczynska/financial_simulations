@@ -723,3 +723,89 @@ def test_super_distributions_do_not_depend_on_the_order_of_assets():
     # The first quarter pays from the opening holdings alone: 1% of $80,000 plus 2% of $20,000.
     first = ab.events.query("event == 'distribution' and account == 'accumulation'")
     assert first.groupby("date")["amount"].sum().iloc[0] == pytest.approx(800 + 400)
+
+
+def _busy_three_years():
+    """Pay, a home loan, an investment property, a pension, cash interest, rebalancing and a spending rule."""
+    from financial_simulations.retirement.ledger import InvestmentProperty, Mortgage, SpendingRule
+    from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
+
+    years = project_rulesets(RULES, "2028-29", ProjectionAssumptions(0.025, 0.035))
+    scenario = scenario_with(
+        Person("1966-03-01", retirement_date="2027-09-10"), outside_cash=30000, cash_buffer=10000, cash_interest=0.03,
+        outside_parcels=(Parcel("AU", 300000, 200000, "2015-03-02"), Parcel("GL", 250000, 260000, "2026-01-15")),
+        outside_weights={"AU": 0.5, "GL": 0.5}, super_units={"GL": 600000},
+        income={"AU": AssetIncome(0.04, 0.8), "GL": AssetIncome(0.02)}, employment=Employment(140000, "2026-07-02", 300),
+        annual_spending=90000, spending_growth=0.025, pension=Pension("2027-10-01"), payg_withholding=True,
+        age_pension=True, super_realised_gains=0.2, outside_rebalance=True, super_rebalance=True,
+        mortgage=Mortgage(150000, 0.06, 10, "2026-07-02", 0.5),
+        investment_property=InvestmentProperty(600000, 550, Mortgage(300000, 0.06, 25, "2026-07-02")),
+        spending_rule=SpendingRule("guyton_klinger", start_rate=0.05), end_date="2029-06-30")
+    return market(end="2029-06-29", seed=5), scenario, years
+
+
+def _assert_same_ledger(one, other):
+    pd.testing.assert_frame_equal(one.daily, other.daily, check_exact=True)
+    pd.testing.assert_frame_equal(one.events, other.events, check_exact=True)
+    assert one.annual == other.annual and one.outstanding == other.outstanding
+
+
+def test_the_shorter_path_for_quiet_days_changes_no_result():
+    from financial_simulations.retirement.ledger import _run
+
+    path, scenario, years = _busy_three_years()
+    result = run_ledger(path, scenario, years)
+    assert {"sale", "buy", "salary", "pension_payment", "mortgage_repayment", "rent", "rebalance", "spending_rule",
+            "tax_settlement"} <= set(result.events["event"])
+    _assert_same_ledger(result, _run(path, scenario, years, every_day=True))
+
+
+def test_branching_at_retirement_equals_each_strategys_own_run():
+    from financial_simulations.retirement.ledger import SpendingRule, run_ledger_branches
+
+    path, scenario, years = _busy_three_years()
+    scenarios = [scenario, *(replace(scenario, spending_rule=SpendingRule(kind, start_rate=0.05))
+                             for kind in ("fixed", "vanguard", "percent"))]
+    branched = run_ledger_branches(path, scenarios, years)
+    for one, each in zip(branched, scenarios):
+        _assert_same_ledger(one, run_ledger(path, each, years))
+    # The strategies really differ after retirement, and are the same before it.
+    paid = [result.daily["spending_paid"] for result in branched]
+    assert not paid[0].equals(paid[3]) and paid[0].loc[:"2027-09-09"].equals(paid[3].loc[:"2027-09-09"])
+    with pytest.raises(ValueError, match="only in their spending rule"):
+        run_ledger_branches(path, [scenario, replace(scenario, annual_spending=1.0)], years)
+    # Already retired at the start: no days are shared, and each strategy runs in full.
+    retired = [replace(each, person=Person("1966-03-01", retirement_date="2026-01-01"), employment=None, pension=None)
+               for each in scenarios[:2]]
+    for one, each in zip(run_ledger_branches(path, retired, years), retired):
+        _assert_same_ledger(one, run_ledger(path, each, years))
+
+
+def test_the_path_summary_takes_the_sums_and_month_ends_the_frame_gave():
+    """The summary and the yearly flows read year slices and month-ends from arrays (ADR 0062), not from a frame."""
+    from datetime import date
+
+    from financial_simulations.retirement.flows import HOUSEHOLD, household_flows
+    from financial_simulations.retirement.paths import SERIES, _summarise
+    from financial_simulations.retirement.real import real_daily
+
+    path, scenario, years = _busy_three_years()
+    result = run_ledger(path, scenario, years)
+    daily = real_daily(result.daily, 0.025)
+    flows = household_flows(daily, inflation=True)
+    for year, part in daily.groupby(daily.index.year + (daily.index.month >= 7)):
+        mine = flows.loc[flows["FY ending"] == year].set_index("Flow")
+        for column, label, sign in HOUSEHOLD:
+            assert mine.loc[label, "AUD"] == (sign * float(part[column].sum()) if column in part else 0.0)
+        assert mine["Closing"].iloc[0] == float(part["total"].iloc[-1]) and mine["Days"].iloc[0] == len(part)
+    assert set(flows["FY ending"]) == {2027, 2028, 2029}
+
+    _, monthly, rows = _summarise(0, result, date(2027, 9, 10), 0.025)
+    for name, columns in SERIES:
+        assert monthly[name].tolist() == daily[list(columns)].sum(axis=1).resample("ME").last().tolist()
+    sums = daily[["spending_paid", "tax_paid", "age_pension"]].resample("YE-JUN").sum()
+    for column, label in (("spending_paid", "Spending paid"), ("tax_paid", "Tax paid"), ("age_pension", "Age Pension")):
+        assert [row[label] for row in rows] == sums[column].tolist()
+    assert [row["Wealth at 1 July"] for row in rows] == [float(daily["total"].iloc[0])] + [
+        float(daily["total"].loc[f"{year}-06-30"]) for year in (2027, 2028)]
+    assert [row["Full retired year"] for row in rows] == [False, False, True]

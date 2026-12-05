@@ -114,7 +114,12 @@ puts every compared strategy through the daily ledger on **every** retirement pa
 paths. Each worker task takes a chunk of paths and, for each path, gathers its market draw once and runs every
 strategy's ledger on it. The strategies therefore see identical markets, and any difference between them on a
 path comes from the strategy alone. Before the retirement date their ledgers are identical, so every strategy
-reaches retirement with the same wealth on each path (a test checks this). `run_plan` returns the first
+reaches retirement with the same wealth on each path (a test checks this). Those days are calculated once per
+path: `strategy_ledgers` passes the strategies' scenarios to `run_ledger_branches`, which runs the first strategy
+in full and starts each of the others from a copy of the ledger's state at the retirement date
+([ADR 0062](../decisions/0062-skip-quiet-days-and-branch-at-retirement.md);
+[retirement-ledger.md](retirement-ledger.md)). Each strategy's ledger equals the one it would have alone. Saving
+full ledgers uses the same function. `run_plan` returns the first
 compared strategy's `PlanRun`; its `strategies` field holds every strategy's `PlanRun`, by rule in the plan's
 order, each with its own representative path, bands, tables and notes, and all sharing one portfolio analysis.
 
@@ -249,7 +254,10 @@ The first `retirement_paths` of those same joint draws run through the
 Australian-dollar returns; in the `USD` setting US-dollar returns are explicitly
 applied as an **AUD proxy**. Australian distribution components are absent. Ledgers run in worker processes when there are
 more than four; each worker returns only a summary row, month-end account
-series and financial-year rows. Every calculated path is classified:
+series and financial-year rows. The summary takes each month's last day and each financial year's rows by position
+in the daily arrays (`year_spans` and `yearly_flows` in `retirement/flows.py`); the figures are those the frame's
+own month-end and yearly sums gave ([ADR 0062](../decisions/0062-skip-quiet-days-and-branch-at-retirement.md)).
+Every calculated path is classified:
 
 - **funded:** all spending and tax was paid, and the tax owed at the
   horizon can be settled;

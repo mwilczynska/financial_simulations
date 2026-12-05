@@ -64,10 +64,12 @@ Scope and conventions (see docs/methodology/retirement-ledger.md):
   (which spending rules use) leaves it out (docs/methodology/investment-property.md).
 """
 
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from math import isfinite
 
+import numpy as np
 import pandas as pd
 
 from financial_simulations.dates import as_date
@@ -524,6 +526,90 @@ def _value(units, prices):
 
 def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) -> LedgerResult:
     """Run the daily ledger; unsupported rules or missing rule years raise ``UnsupportedRule``."""
+    return _run(path, scenario, rules_by_year)
+
+
+def run_ledger_branches(path: MarketPath, scenarios, rules_by_year: dict) -> list:
+    """Run scenarios that differ only in their spending rule, calculating the days before retirement once.
+
+    A spending rule is first used on the retirement date, so until then every scenario's ledger is the same. The
+    first scenario runs in full and its state at the start of the retirement date is kept; each other scenario
+    continues from a copy of that state. Every result equals ``run_ledger`` for that scenario. Returns one entry per
+    scenario, in order: its ``LedgerResult``, or the ``UnsupportedRule`` its run raised.
+    """
+    scenarios = list(scenarios)
+    first = scenarios[0]
+    if any(replace(scenario, spending_rule=first.spending_rule) != first for scenario in scenarios[1:]):
+        raise ValueError("Branched scenarios may differ only in their spending rule.")
+    kept, results = [], []
+    for number, scenario in enumerate(scenarios, start=1):
+        try:
+            if kept:
+                results.append(_run(path, scenario, rules_by_year, resume=kept[0]))
+            else:
+                # The state is kept only while another scenario is still to run. When the retirement date is outside
+                # the run, or a run stops before it, there is nothing to keep and each scenario runs in full.
+                results.append(_run(path, scenario, rules_by_year, snapshot_on=first.person.retirement_date,
+                                    keep=kept if number < len(scenarios) else None))
+        except UnsupportedRule as exc:
+            results.append(exc)
+    return results
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """A ledger's whole running state at the start of day ``index``, for ``run_ledger_branches``."""
+
+    index: int
+    day: date
+    parts: dict
+
+
+def _copy_parts(parts: dict) -> dict:
+    """An independent copy of a ledger's running state.
+
+    Lists and dictionaries that the run changes are copied; their entries are shared where the run only ever
+    replaces them (parcels, logged events, yearly records, rule sets).
+    """
+    state = parts["state"]
+    out = dict(parts)
+    out["state"] = _State(state.cash, list(state.parcels), dict(state.outside_units), dict(state.super_acc),
+                          dict(state.super_pen), dict(state.prices), state.tba, state.pension_minimum, state.pension_paid,
+                          [dict(item) for item in state.liabilities], [dict(item) for item in state.division_296],
+                          list(state.pending), {**state.fy, "events": list(state.fy["events"])})
+    for name in ("home", "prop_loan"):
+        out[name] = copy(parts[name])  # the repayment schedule and terms are shared; the balances are not
+    for name in ("super_cost", "tenure", "work_bonus", "nonconcessional", "unused", "rule_state"):
+        out[name] = dict(parts[name])
+    for name in ("events", "annual", "spending_due"):
+        out[name] = list(parts[name])
+    out["unpaid_tax"] = [dict(item) for item in parts["unpaid_tax"]]
+    out["estate"] = {**parts["estate"], "costs_due": list(parts["estate"]["costs_due"])}
+    out["house"] = {**parts["house"], "costs_due": list(parts["house"]["costs_due"]),
+                    "rent_due": list(parts["house"]["rent_due"])}
+    out["columns"] = {name: list(values) for name, values in parts["columns"].items()}
+    out["arrivals"] = set(parts["arrivals"])
+    return out
+
+
+# The daily frame's columns after the date, in order: balances, then each day's flows, then amounts in transit.
+BALANCES = ("is_observation", "cash", "outside_investments", "accumulation", "pension", "mortgage", "property_value",
+            "property_loan", "home_value", "home_in_wealth", "total", "spendable", "super_accessible")
+FLOWS = ("market_pnl", "salary", "employer_contributions", "contributions_tax", "spending_paid", "shortfall", "tax_paid",
+         "tax_unpaid", "fund_tax", "distributions", "pension_payments", "lump_sums", "interest", "age_pension",
+         "division_296", "mortgage_interest", "mortgage_repaid", "rent", "property_costs", "property_interest",
+         "property_loan_repaid", "property_growth", "home_costs", "home_growth", "rent_paid")
+IN_TRANSIT = ("pending_contributions", "tax_liabilities")
+
+
+def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, every_day: bool = False,
+         snapshot_on: date | None = None, keep: list | None = None, resume: _Snapshot | None = None) -> LedgerResult:
+    """The daily ledger behind ``run_ledger``.
+
+    ``every_day`` runs the full day's code on every calendar day, with no shorter path for quiet days; the result is
+    the same (a test compares them). ``snapshot_on`` appends the state at the start of that day to ``keep`` when the
+    day falls after the first day of the run; ``resume`` continues from such a state.
+    """
     if path.currency != "AUD":
         raise ValueError("The retirement ledger accounts in AUD; convert or supply an AUD market path.")
     assets, person = path.assets, scenario.person
@@ -565,7 +651,7 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
         raise ValueError("The share of super gains realised each year must be between 0 and 1.")
     # Aggregate cost base of each super account; the opening balance is taken to carry no accrued gain.
     super_cost = {"accumulation": _value(state.super_acc, state.prices), "pension": 0.0}
-    events, rows, annual = [], [], []
+    events, annual = [], []
     paydays = set()
     if scenario.employment:
         payday = scenario.employment.first_payday
@@ -759,75 +845,140 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
             number = quarter_numbers[when] = when.year * 4 + (when.month - 1) // 3
         return number
 
-    def sale_order():
-        """Sort key for today's sale: taxable gain per dollar of proceeds if the whole parcel were sold, then age.
+    def anniversary_of(acquired):
+        anniversary = anniversaries.get(acquired)
+        if anniversary is None:
+            anniversary = anniversaries[acquired] = twelve_month_anniversary(acquired)
+        return anniversary
 
-        The arithmetic of ``parcel_gains`` without building CGT events: a discount-eligible gain counts at
-        ``1 - discount``, and losses are negative.
-        """
-        rules = state.fy["rules"]
-        keep = 1 - rules["cgt_discount_individual"]
-        cpi = rules["assumed_cpi_annual"] if day >= reform else None  # rule sets before the reform have none
-        prices = state.prices
-        today = quarter_of(day)
+    def indexation(quarters, cpi):
+        factor = quarter_factors.get((quarters, cpi))
+        if factor is None:
+            factor = quarter_factors[quarters, cpi] = indexation_for_quarters(quarters, cpi)
+        return factor
 
-        def key(parcel):
-            value = parcel.units * prices[parcel.asset]
-            if value <= 0:
-                return 0.0, parcel.acquired
-            anniversary = anniversaries.get(parcel.acquired)
-            if anniversary is None:
-                anniversary = anniversaries[parcel.acquired] = twelve_month_anniversary(parcel.acquired)
-            held = day > anniversary
-            if day < reform:
-                gain = value - parcel.cost_base
-                return (gain * keep if held and gain > 0 else gain) / value, parcel.acquired
-            taxable, base, spent = 0.0, parcel.cost_base, parcel.acquired
-            if parcel.reform_value is not None:
-                deferred = parcel.reform_value - parcel.cost_base
-                taxable = deferred * keep if held and deferred > 0 else deferred
-                base, spent = parcel.reform_value, reform
-            factor = 1.0
-            if held:
-                quarters = today - quarter_of(spent)
-                factor = quarter_factors.get((quarters, cpi))
-                if factor is None:
-                    factor = quarter_factors[quarters, cpi] = indexation_for_quarters(quarters, cpi)
-            return (taxable + (value - base * factor if value > base * factor else min(0.0, value - base))) / value, \
-                parcel.acquired
+    indexation_tables = {}
 
-        return key
+    def indexation_table(cpi, quarters):
+        """Indexation factors for 0 to at least ``quarters`` whole quarters, as an array to index by quarters."""
+        table = indexation_tables.get(cpi)
+        if table is None or len(table) <= quarters:
+            table = indexation_tables[cpi] = np.array([indexation(q, cpi) for q in range(quarters + 41)], dtype=float)
+        return table
+
+    # The outside parcels again as arrays, one element per parcel in the order of ``state.parcels``, so that a sale
+    # ranks and totals them without visiting each parcel in Python (ADR 0062). The parcels themselves stay the
+    # record: every amount in a sale is still calculated from the parcel sold. ``book["of"]`` is the list described.
+    book = {"of": None, "count": 0}
+    asset_number = {asset: number for number, asset in enumerate(assets)}
+
+    def parcel_arrays(parcels):
+        return {"asset": np.array([asset_number[p.asset] for p in parcels], dtype=np.intp),
+                "units": np.array([p.units for p in parcels], dtype=float),
+                "cost": np.array([p.cost_base for p in parcels], dtype=float),
+                "acquired": np.array([p.acquired.toordinal() for p in parcels], dtype=np.int64),
+                "anniversary": np.array([anniversary_of(p.acquired).toordinal() for p in parcels], dtype=np.int64),
+                "quarter": np.array([quarter_of(p.acquired) for p in parcels], dtype=np.int64),
+                # A parcel held at the reform has a deferred gain up to its value then, which becomes its base.
+                "reformed": np.array([p.reform_value is not None for p in parcels], dtype=bool),
+                "base": np.array([p.cost_base if p.reform_value is None else p.reform_value for p in parcels], dtype=float),
+                # Adding a NumPy number to a total makes the total a NumPy number; totals keep the type they had.
+                "numpy_units": np.array([isinstance(p.units, np.generic) for p in parcels], dtype=bool)}
+
+    def parcel_book():
+        """The arrays for ``state.parcels`` as it is now: purchases since the last sale are added to them."""
+        parcels = state.parcels
+        if book["of"] is not parcels or book["count"] > len(parcels):
+            book.update(parcel_arrays(parcels), of=parcels, count=len(parcels))
+        elif book["count"] < len(parcels):
+            added = parcel_arrays(parcels[book["count"]:])
+            book.update({name: np.concatenate([book[name], values]) for name, values in added.items()}, count=len(parcels))
+        return book
 
     def sell_parcels(targets, purpose):
-        """Sell ``targets`` (AUD by asset), lowest taxable gain per dollar first; record each CGT event."""
-        remaining_parcels = []
+        """Sell ``targets`` (AUD by asset), lowest taxable gain per dollar first; record each CGT event.
+
+        Within the assets being sold, parcels rank by the taxable gain per dollar of proceeds if the whole parcel
+        were sold, then by acquisition date; parcels equal in both keep their order. That is the arithmetic of
+        ``parcel_gains`` without building CGT events: a discount-eligible gain counts at ``1 - discount``, and
+        losses are negative. It runs on the arrays, each element going through the operations a parcel-by-parcel
+        calculation applies, in the same order.
+        """
         targets = dict(targets)
-        sold_total = 0.0
-        selling = [p for p in state.parcels if targets.get(p.asset, 0.0) > TOLERANCE]
-        kept = [p for p in state.parcels if targets.get(p.asset, 0.0) <= TOLERANCE]
-        remaining_parcels.extend(kept)
-        for parcel in sorted(selling, key=sale_order()):
-            target = targets.get(parcel.asset, 0.0)
-            value = parcel.units * state.prices[parcel.asset]
-            if target <= TOLERANCE or value <= 0:
-                remaining_parcels.append(parcel)
-                continue
-            sold = min(value, target)
-            fraction = sold / value
+        arrays, parcels = parcel_book(), state.parcels
+        asset_of, units, acquired = arrays["asset"], arrays["units"], arrays["acquired"]
+        wanted = np.array([targets.get(asset, 0.0) for asset in assets], dtype=float) > TOLERANCE
+        selling, kept = np.flatnonzero(wanted[asset_of]), np.flatnonzero(~wanted[asset_of])
+        # Usually every asset held is being sold, and the arrays are used as they are.
+        chosen = (lambda values: values[selling]) if len(kept) else (lambda values: values)
+        rules = state.fy["rules"]
+        keep = 1 - rules["cgt_discount_individual"]
+        value = chosen(units) * np.array([state.prices[asset] for asset in assets], dtype=float)[chosen(asset_of)]
+        cost = chosen(arrays["cost"])
+        discounted = day.toordinal() > chosen(arrays["anniversary"])  # held 12 months
+        if day < reform:
+            gain = value - cost
+            taxable = np.where(discounted & (gain > 0), gain * keep, gain)
+        else:
+            cpi = rules["assumed_cpi_annual"]  # rule sets before the reform have none
+            base = chosen(arrays["base"])
+            deferred = base - cost  # zero for a parcel bought since the reform, whose base is its cost
+            quarters = quarter_of(day) - np.where(chosen(arrays["reformed"]), quarter_of(reform), chosen(arrays["quarter"]))
+            indexed = base * np.where(discounted, indexation_table(cpi, int(quarters.max(initial=0)))[quarters], 1.0)
+            taxable = (np.where(discounted & (deferred > 0), deferred * keep, deferred)
+                       + np.where(value > indexed, value - indexed, np.minimum(0.0, value - base)))
+        key = np.divide(taxable, value, out=np.zeros(len(value)), where=value > 0)  # a worthless parcel ranks at zero
+        rank = np.lexsort((chosen(acquired), key))  # stable: by key, then acquisition date
+        ranked, ranked_value = (selling[rank] if len(kept) else rank), value[rank]
+        ranked_asset = asset_of[ranked]
+        # Each asset's sale takes its parcels in ranked order until its target is met.
+        sales = []
+        for number in np.flatnonzero(wanted).tolist():
+            target = targets[assets[number]]
+            places, seen = np.flatnonzero(ranked_asset == number), 0
+            while target > TOLERANCE and seen < len(places):
+                for place in places[seen:seen + 16].tolist():
+                    if target <= TOLERANCE:
+                        break
+                    if ranked_value[place] <= 0:
+                        continue
+                    parcel = parcels[ranked[place]]
+                    worth = parcel.units * state.prices[parcel.asset]
+                    sold = min(worth, target)
+                    sales.append((place, parcel, sold, sold / worth))
+                    target = target - sold
+                seen += 16
+        # The sales are recorded in ranked order across the assets.
+        parcels, sold_total, gone = list(parcels), 0.0, []
+        for place, parcel, sold, fraction in sorted(sales, key=lambda sale: sale[0]):
             cost = parcel.cost_base * fraction
             gains = parcel_gains(parcel, sold, fraction)
             state.fy["events"].extend(gains)
             log("sale", sold, "outside", asset=parcel.asset, gain=sum(g.amount for g in gains), acquired=str(parcel.acquired),
                 purpose=purpose, **{f"{g.category}_gain": g.amount for g in gains})
-            targets[parcel.asset] = target - sold
             sold_total += sold
             if fraction < 1 - 1e-12:
-                remaining_parcels.append(Parcel(parcel.asset, parcel.units * (1 - fraction), parcel.cost_base - cost, parcel.acquired,
-                                                None if parcel.reform_value is None else parcel.reform_value * (1 - fraction)))
-        state.parcels = sorted(remaining_parcels, key=lambda p: p.acquired)
-        state.outside_units = {a: 0.0 for a in assets}
-        for parcel in remaining_parcels:
-            state.outside_units[parcel.asset] += parcel.units
+                rest = Parcel(parcel.asset, parcel.units * (1 - fraction), parcel.cost_base - cost, parcel.acquired,
+                              None if parcel.reform_value is None else parcel.reform_value * (1 - fraction))
+                index = ranked[place]
+                parcels[index] = rest
+                units[index], arrays["cost"][index] = rest.units, rest.cost_base
+                arrays["base"][index] = rest.cost_base if rest.reform_value is None else rest.reform_value
+                arrays["numpy_units"][index] = isinstance(rest.units, np.generic)
+            else:
+                gone.append(place)
+        # Units are totalled over the parcels left: assets not sold in holding order, then the ranked parcels.
+        left = np.concatenate([kept, np.delete(ranked, gone) if gone else ranked])
+        # ``bincount`` adds each parcel's units to its asset's total in the order given, as a loop would.
+        left_asset = asset_of[left]
+        totals = np.bincount(left_asset, weights=units[left], minlength=len(assets))
+        numpy_total = np.bincount(left_asset, weights=arrays["numpy_units"][left], minlength=len(assets)) > 0
+        state.outside_units = {asset: totals[number] if numpy_total[number] else float(totals[number])
+                               for number, asset in enumerate(assets)}
+        order = left[np.argsort(acquired[left], kind="stable")]
+        state.parcels = [parcels[index] for index in order.tolist()]
+        book.update({name: values[order] for name, values in arrays.items() if isinstance(values, np.ndarray)},
+                    of=state.parcels, count=len(state.parcels))
         return sold_total
 
     def rebalance():
@@ -1015,7 +1166,123 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
     # ``closing`` is spendable wealth (assets less the home loan; investment property equity excluded), which spending
     # rules use; ``closing_assets`` is assets alone.
     closing, closing_assets, rules = None, None, None
-    while day <= end:
+
+    # The calendar: every day of the run, its observation number (or None) and the growth factors of each return.
+    count = (end - start).days + 1
+    days = [start + timedelta(days=n) for n in range(count)]
+    observed = [observations.get(d) for d in days]
+    factors = [tuple(row) for row in 1 + np.asarray(path.returns)]
+    columns = {"is_observation": [n is not None for n in observed], "super_accessible": [d >= access for d in days]}
+    columns = {name: columns.get(name) or [0.0] * count for name in (*BALANCES, *FLOWS, *IN_TRANSIT)}
+
+    # Busy days: something is scheduled, so the full day's code runs. Every other day can be quiet (ADR 0062).
+    busy = bytearray([1]) * count if every_day else bytearray(count)
+
+    def mark(dates):
+        for d in dates:
+            if start <= d <= end:
+                busy[(d - start).days] = 1
+
+    mark([start, reform, *(year.end for year in rules_by_year.values()), *rebalance_days, *quarter_ends, *paydays,
+          *pension_paydays, *nonconcessional, *home.days, *prop_loan.days])
+    mark(d for d in days if d.day == 1)  # includes each 1 July
+    if move_in is not None:
+        mark([move_in])
+    if scenario.pension:
+        mark([scenario.pension.commence, *(d for d in month_ends if d >= scenario.pension.commence)])
+    if mortgage or prop or home_terms:
+        # Interest is charged and values grow on each month's last day; with no loan or property nothing happens then.
+        mark(d - timedelta(days=1) for d in [*days[1:], end + timedelta(days=1)] if d.day == 1)
+    # From this day all cash above the buffer is invested at each observation close (always, without a fixed amount).
+    sweep_from = 0
+    if scenario.outside_contribution_per_payday is not None:
+        retires = person.retirement_date
+        sweep_from = count if retires is None else min(max((retires - start).days, 0), count)
+    cash_buffer = scenario.cash_buffer
+    # Kept from each busy day for the quiet days after it: contribution arrival dates, whether anything waits for
+    # the next observation, the first day tax falls due, the amounts in transit and the three account values.
+    arrivals, waiting, tax_from = set(), False, count
+    pending_total = liabilities_total = 0
+    outside_value = acc_value = pen_value = 0.0
+    position = 0
+    snapshot_at = None
+    if keep is not None and snapshot_on is not None and start < snapshot_on <= end:
+        snapshot_at = (snapshot_on - start).days
+    if resume is not None:
+        if not 0 < resume.index < count or days[resume.index] != resume.day:
+            raise ValueError("The saved ledger state does not belong to this market path's calendar.")
+        parts = _copy_parts(resume.parts)
+        state, super_cost, events, annual, columns = (parts[k] for k in ("state", "super_cost", "events", "annual", "columns"))
+        home, prop_loan, estate, house, tenure = (parts[k] for k in ("home", "prop_loan", "estate", "house", "tenure"))
+        home_terms, home_growth, work_bonus, nonconcessional = (parts[k] for k in ("home_terms", "home_growth", "work_bonus",
+                                                                                   "nonconcessional"))
+        tsb_prior, unused, losses_bf, period = (parts[k] for k in ("tsb_prior", "unused", "losses_bf", "period"))
+        spending_due, unpaid_tax, saving_due, rule_state = (parts[k] for k in ("spending_due", "unpaid_tax", "saving_due",
+                                                                               "rule_state"))
+        closing, closing_assets, rules = (parts[k] for k in ("closing", "closing_assets", "rules"))
+        arrivals, waiting, tax_from = (parts[k] for k in ("arrivals", "waiting", "tax_from"))
+        pending_total, liabilities_total = parts["pending_total"], parts["liabilities_total"]
+        outside_value, acc_value, pen_value = (parts[k] for k in ("outside_value", "acc_value", "pen_value"))
+        position = resume.index
+    # The columns a quiet day writes; every other flow stays zero.
+    quiet_columns = [columns[name] for name in (
+        "cash", "outside_investments", "accumulation", "pension", "mortgage", "property_value", "property_loan",
+        "home_value", "home_in_wealth", "total", "spendable", "market_pnl", "interest", "mortgage_interest",
+        "property_interest", "pending_contributions", "tax_liabilities")]
+    while position < count:
+        day = days[position]
+        observation = observed[position]
+        if position == snapshot_at:
+            keep.append(_Snapshot(position, day, _copy_parts({
+                "state": state, "super_cost": super_cost, "events": events, "annual": annual, "columns": columns,
+                "home": home, "prop_loan": prop_loan, "estate": estate, "house": house, "tenure": tenure,
+                "home_terms": home_terms, "home_growth": home_growth, "work_bonus": work_bonus,
+                "nonconcessional": nonconcessional, "tsb_prior": tsb_prior, "unused": unused, "losses_bf": losses_bf,
+                "period": period, "spending_due": spending_due, "unpaid_tax": unpaid_tax, "saving_due": saving_due,
+                "rule_state": rule_state, "closing": closing, "closing_assets": closing_assets, "rules": rules,
+                "arrivals": arrivals, "waiting": waiting, "tax_from": tax_from, "pending_total": pending_total,
+                "liabilities_total": liabilities_total, "outside_value": outside_value, "acc_value": acc_value,
+                "pen_value": pen_value})))
+        if not busy[position] and day not in arrivals:
+            # Perhaps a quiet day. Interest is worked out first, because cash above the buffer after it is invested.
+            quiet_cash, credited = state.cash, 0.0
+            if daily_interest and quiet_cash > 0:
+                credited = quiet_cash * daily_interest
+                quiet_cash = quiet_cash + credited
+            if observation is None or not (waiting or position >= tax_from
+                                           or (position >= sweep_from and quiet_cash - cash_buffer > TOLERANCE)):
+                # A quiet day: the statements the full day below would run, in its order, and nothing else.
+                opening = closing_assets
+                mortgage_interest = home.accrue()
+                property_interest = prop_loan.accrue()
+                state.fy["property_interest"] += property_interest
+                if daily_interest and state.cash > 0:
+                    state.cash = quiet_cash
+                    state.fy["interest"] += credited
+                market_pnl = 0.0
+                if observation is not None:
+                    prices = state.prices
+                    for asset, multiple in zip(assets, factors[observation - 1]):
+                        prices[asset] *= multiple
+                    outside_value = _value(state.outside_units, prices)
+                    acc_value, pen_value = _value(state.super_acc, prices), _value(state.super_pen, prices)
+                    assets_total = state.cash + outside_value + acc_value + pen_value
+                    market_pnl = assets_total - opening - credited
+                    rule_state["fy_pnl"] += market_pnl
+                else:
+                    assets_total = state.cash + outside_value + acc_value + pen_value
+                mortgage_owed, property_owed = owed(), prop_loan.owed()
+                spendable = assets_total - mortgage_owed
+                home_in_wealth = house["value"] if tenure["moved"] else 0.0
+                total = spendable + estate["value"] - property_owed + home_in_wealth
+                closing, closing_assets = spendable, assets_total
+                for column, value in zip(quiet_columns, (
+                        state.cash, outside_value, acc_value, pen_value, mortgage_owed, estate["value"], property_owed,
+                        house["value"], home_in_wealth, total, spendable, market_pnl, credited, mortgage_interest,
+                        property_interest, pending_total, liabilities_total)):
+                    column[position] = value
+                position += 1
+                continue
         if rules is None or (day.month, day.day) == (7, 1):  # the rule set changes only on 1 July
             rules = rules_by_year[financial_year_of(day)]
         if (day.month, day.day) == (7, 1) and day != start:
@@ -1058,7 +1325,6 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
             state.cash += interest
             state.fy["interest"] += interest
             flows["interest"] = interest
-        observation = observations.get(day)
         if day in rebalance_days:
             rebalance()
         if observation:
@@ -1450,17 +1716,27 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
         closing, closing_assets = spendable, assets_total
         if rule_state["fy_open"] is None:
             rule_state["fy_open"] = spendable  # opening wealth for the first year's return
-        rows.append({"date": day, "is_observation": observation is not None, "cash": state.cash,
-                     "outside_investments": outside_value, "accumulation": acc_value, "pension": pen_value,
-                     "mortgage": mortgage_owed, "property_value": estate["value"], "property_loan": property_owed,
-                     "home_value": house["value"], "home_in_wealth": home_in_wealth, "total": total, "spendable": spendable, "super_accessible": day >= access, **flows,
-                     "pending_contributions": sum(p[1] for p in state.pending),
-                     "tax_liabilities": sum(l["amount"] for l in state.liabilities)})
-        day += timedelta(days=1)
-    # Column lists build the frame several times faster than a list of row dictionaries, with the same dtypes.
-    daily = pd.DataFrame({column: [row[column] for row in rows] for column in rows[0]}).set_index("date")
-    daily.index = pd.DatetimeIndex(daily.index, name="Date")
-    last = day - timedelta(days=1)
+        pending_total = sum(p[1] for p in state.pending)
+        liabilities_total = sum(l["amount"] for l in state.liabilities)
+        for name, value in (("cash", state.cash), ("outside_investments", outside_value), ("accumulation", acc_value),
+                            ("pension", pen_value), ("mortgage", mortgage_owed), ("property_value", estate["value"]),
+                            ("property_loan", property_owed), ("home_value", house["value"]),
+                            ("home_in_wealth", home_in_wealth), ("total", total), ("spendable", spendable),
+                            ("pending_contributions", pending_total), ("tax_liabilities", liabilities_total)):
+            columns[name][position] = value
+        for name, value in flows.items():
+            columns[name][position] = value
+        # What the quiet days after this one need to know (see the top of the loop).
+        arrivals = {p[0] for p in state.pending}
+        waiting = bool(spending_due or saving_due or house["costs_due"] or house["rent_due"] or estate["costs_due"]
+                       or home.due > TOLERANCE or prop_loan.due > TOLERANCE)
+        falling_due = [item["due"] for item in (*state.liabilities, *state.division_296)]
+        tax_from = min(max((min(falling_due) - start).days, 0), count) if falling_due else count
+        position += 1
+    # One array per column: NumPy gives each list the dtype pandas inferred from a list of row dictionaries.
+    daily = pd.DataFrame({name: np.array(values) for name, values in columns.items()},
+                         index=pd.DatetimeIndex(pd.Index(days, dtype=object), name="Date"))
+    last = end
     unassessed = None
     if last != state.fy["rules"].end:
         fy = state.fy

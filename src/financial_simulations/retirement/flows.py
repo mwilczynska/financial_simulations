@@ -11,6 +11,7 @@ transfer.
 
 from datetime import date
 
+import numpy as np
 import pandas as pd
 
 from financial_simulations.rules.au.parameters import load_ruleset
@@ -76,6 +77,49 @@ def _financial_years(index: pd.DatetimeIndex) -> pd.Index:
     return index.year + (index.month >= 7)
 
 
+def year_spans(index: pd.DatetimeIndex) -> list:
+    """``(financial year end, first row, row after the last)`` for each financial year of an index in date order."""
+    years = np.asarray(_financial_years(index))
+    starts = np.flatnonzero(np.r_[True, years[1:] != years[:-1]])
+    return [(int(years[begin]), int(begin), int(end)) for begin, end in zip(starts, np.r_[starts[1:], len(years)])]
+
+
+def _total(values: np.ndarray):
+    """The sum of a column's rows as ``Series.sum`` gives it: NumPy's sum, with a missing value counted as zero."""
+    total = values.sum()
+    return total if total == total else np.nansum(values)
+
+
+def yearly_flows(daily: pd.DataFrame, inflation: bool = False) -> list:
+    """``household_flows`` as one record per financial year: ``FY ending``, ``Opening``, ``Closing``, ``Days`` and
+    ``flows`` (label to signed AUD, in ``HOUSEHOLD`` order, then ``Inflation`` when asked for).
+
+    The path summary reads these directly; building a frame for each of thousands of paths cost more than the sums
+    (ADR 0062). Each sum is NumPy's sum of the year's rows of one column, as it was through the frame.
+    """
+    if not daily.index.is_monotonic_increasing:
+        raise ValueError("The daily frame must be in date order.")
+    total = daily["total"].to_numpy()
+    columns = [(daily[column].to_numpy(dtype=float), label, sign) for column, label, sign in HOUSEHOLD if column in daily]
+    absent = [label for column, label, _ in HOUSEHOLD if column not in daily]
+    years = []
+    for year, begin, end in year_spans(daily.index):
+        sums = [(_total(values[begin:end]), label, sign) for values, label, sign in columns]
+        if begin:
+            opening = float(total[begin - 1])
+        else:
+            # Before the first day: its closing wealth less the day's own flows.
+            opening = float(total[0] - float(sum(sign * _total(values[:1]) for values, _, sign in columns)))
+        closing = float(total[end - 1])
+        flows = {label: sign * float(value) for value, label, sign in sums}
+        flows.update({label: 0.0 for label in absent})
+        flows = {label: flows[label] for _, label, _ in HOUSEHOLD}
+        if inflation:
+            flows["Inflation"] = closing - opening - float(sum(sign * value for value, _, sign in sums))
+        years.append({"FY ending": year, "Opening": opening, "Closing": closing, "Days": end - begin, "flows": flows})
+    return years
+
+
 def household_flows(daily: pd.DataFrame, inflation: bool = False) -> pd.DataFrame:
     """One row per financial year and flow; ``AUD`` is signed (in positive, out negative).
 
@@ -85,24 +129,9 @@ def household_flows(daily: pd.DataFrame, inflation: bool = False) -> pd.DataFram
     ``Inflation`` flow then carries the buying power wealth lost in the year, so
     the flows still sum to the net change.
     """
-    years = _financial_years(daily.index)
-    rows = []
-    for year, part in daily.groupby(years):
-        position = daily.index.get_loc(part.index[0])
-        opening = float(daily["total"].iloc[position - 1]) if position else float(part["total"].iloc[0] - _flows(part.iloc[:1]))
-        closing = float(part["total"].iloc[-1])
-        for column, label, sign in HOUSEHOLD:
-            rows.append({"FY ending": int(year), "Flow": label, "AUD": sign * float(part[column].sum()) if column in part else 0.0,
-                         "Opening": opening, "Closing": closing, "Net change": closing - opening,
-                         "Days": len(part)})
-        if inflation:
-            rows.append({"FY ending": int(year), "Flow": "Inflation", "AUD": closing - opening - _flows(part),
-                         "Opening": opening, "Closing": closing, "Net change": closing - opening, "Days": len(part)})
-    return pd.DataFrame(rows)
-
-
-def _flows(rows: pd.DataFrame) -> float:
-    return float(sum(sign * rows[column].sum() for column, _, sign in HOUSEHOLD if column in rows))
+    return pd.DataFrame([{"FY ending": year["FY ending"], "Flow": label, "AUD": amount, "Opening": year["Opening"],
+                          "Closing": year["Closing"], "Net change": year["Closing"] - year["Opening"], "Days": year["Days"]}
+                         for year in yearly_flows(daily, inflation) for label, amount in year["flows"].items()])
 
 
 def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
