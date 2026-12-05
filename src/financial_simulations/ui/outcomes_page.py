@@ -17,7 +17,8 @@ from financial_simulations.ui import charts
 from financial_simulations.ui.results import derived, header, kept_tabs, strategy_text
 from financial_simulations.ui.state import (affected, compact, dollars, fit, key, money_column, percent_column,
                                             percentile_table, plural, result_key, share, sticky, sticky_choice)
-from financial_simulations.ui.theme import MEDIUM, card, chart_title, draw, explain, legend, tier_headline
+from financial_simulations.ui.theme import (MEDIUM, card, chart_title, draw_once, draw_specification, drawable, explain,
+                                             legend, once, tier_headline)
 
 
 SHORT_HORIZON_AGE = 90  # ledger horizons ending before this age get a warning that ruin can come later
@@ -85,12 +86,24 @@ def headline(run, d):
     e.metric("Bad case: ending wealth", compact(float(outcomes["Ending wealth after tax owed"].quantile(0.05))),
              help="The 5th percentile: one path in twenty ended lower than this.")
     if d.retirement is not None:
-        retirement_card(d.retirement)
+        retirement_card(run, d.retirement)
     with st.expander(f"Your plan in brief: {STRATEGY_NAMES[run.rule]} spending", icon=":material/description:"):
         st.markdown(strategy_text(plan))
 
 
-def retirement_card(summary):
+def retirement_chart(summary):
+    frame = retired_by_age(summary["ages"])
+    low = min(float(frame["Age"].iloc[0]), summary["latest"] - 1.0) - 0.25
+    frame = pd.concat([pd.DataFrame({"Age": [low], "Share retired": [0.0]}), frame], ignore_index=True)
+    chart = alt.Chart(frame).mark_line(interpolate="step-after", color=BLUE, strokeWidth=2).encode(
+        x=alt.X("Age:Q", scale=alt.Scale(domain=[low, summary["latest"] + 0.25], nice=False), title="Age"),
+        y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
+                title="Share of paths retired by this age"),
+        tooltip=[alt.Tooltip("Age:Q", format=".1f"), alt.Tooltip("Share retired:Q", format=".0%")])
+    return chart.properties(height=MEDIUM - 80)
+
+
+def retirement_card(run, summary):
     """When the paths retired, for a plan with a wealth target (ADR 0063)."""
     measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
     with card("retirement_age"):
@@ -104,15 +117,7 @@ def retirement_card(summary):
         e.metric("Reached the target early", f"{summary['reached']:.0%}",
                  help=f"The share of paths whose wealth reached the target before age {summary['latest']}. The others "
                       f"retired at {summary['latest']} without reaching it.")
-        frame = retired_by_age(summary["ages"])
-        low = min(float(frame["Age"].iloc[0]), summary["latest"] - 1.0) - 0.25
-        frame = pd.concat([pd.DataFrame({"Age": [low], "Share retired": [0.0]}), frame], ignore_index=True)
-        chart = alt.Chart(frame).mark_line(interpolate="step-after", color=BLUE, strokeWidth=2).encode(
-            x=alt.X("Age:Q", scale=alt.Scale(domain=[low, summary["latest"] + 0.25], nice=False), title="Age"),
-            y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
-                    title="Share of paths retired by this age"),
-            tooltip=[alt.Tooltip("Age:Q", format=".1f"), alt.Tooltip("Share retired:Q", format=".0%")])
-        draw(chart.properties(height=MEDIUM - 80))
+        draw_once(("retirement_ages", id(run)), lambda: retirement_chart(summary))
 
 
 @st.fragment
@@ -130,13 +135,17 @@ def wealth_tab(run):
             shown = st.pills("Outcomes to draw", present, selection_mode="multi", key=widget, label_visibility="collapsed")
         with right:
             log = st.toggle("Log scale", key=sticky(result_key(run, "all_paths_log"), True))
-        chart, drawn, clipped = charts.all_paths_chart(run.wealth_paths, d.marks, outcomes, shown=tuple(shown),
-                                                       cache_key=id(run), log=log)
+        def all_paths():
+            chart, drawn, clipped = charts.all_paths_chart(run.wealth_paths, d.marks, outcomes, shown=tuple(shown),
+                                                           cache_key=id(run), log=log)
+            return drawable(chart), drawn, clipped
+
+        spec, drawn, clipped = once(("all_paths", id(run), tuple(shown), log), all_paths)
         totals = outcomes["Outcome"].value_counts()
         legend([*[(f"{tier}: {drawn[tier]:,}" + (f" of {totals[tier]:,}" if drawn[tier] < totals[tier] else "") + " drawn",
                    "#6e6e6e" if tier == TIERS[0] else TIER_COLOURS[tier], "line") for tier in drawn],
                 (f"Median of all {len(outcomes):,} paths", BLUE, "line")])
-        draw(chart)
+        draw_specification(spec)
         explain(("Every calculated path is drawn. " if sum(drawn.values()) == len(outcomes) and len(shown) == len(present) else
                  "Every path that ran out or reached the full Age Pension is drawn. The others are a sample spread "
                  "evenly from the lowest to the highest ending wealth, so they show the same spread as all of them. ")
@@ -158,8 +167,9 @@ def wealth_tab(run):
 
         # Spendable wealth differs from total wealth only with an investment property.
         # The home you moved into is already in the Home value band.
-        names = [n for n in dict.fromkeys(bands_all["Series"]) if n != "Home you moved into"
-                 and (n not in OPTIONAL_SERIES or present("Investment property" if n == "Spendable wealth" else n))]
+        names = once(("band_names", id(run)), lambda: [
+            n for n in dict.fromkeys(bands_all["Series"]) if n != "Home you moved into"
+            and (n not in OPTIONAL_SERIES or present("Investment property" if n == "Spendable wealth" else n))])
         chart_title("Range of outcomes", "Median, middle half and 90% of paths at each month end.")
         left, right = st.columns([4, 1], vertical_alignment="center")
         with left:
@@ -167,9 +177,9 @@ def wealth_tab(run):
                                           key=sticky_choice(result_key(run, "wealth_series"), names, names[0]))
         with right:
             wide = st.toggle("Log scale", key=sticky(result_key(run, "wealth_bands_log"), True))
-        bands = run.account_bands.loc[run.account_bands["Series"] == choice]
-        draw(charts.band_chart(bands, f"{choice}, today's dollars" + (" · log scale" if wide else ""), symlog=wide,
-                               marks=d.marks))
+        draw_once(("wealth_bands", id(run), choice, wide), lambda: charts.band_chart(
+            bands_all.loc[bands_all["Series"] == choice], f"{choice}, today's dollars" + (" · log scale" if wide else ""),
+            symlog=wide, marks=d.marks))
         explain("Dark band: the middle half of paths (25th to 75th percentile). Light band: 90% of paths (5th to 95th). "
                 "Line: the median. The bands are worked out month by month, so no single path follows them. "
                 + ("The axis is logarithmic above \\$1,000 and linear below, so \\$0 can be shown and a very high upper "
@@ -241,7 +251,7 @@ def risk_tab(run):
                     "The share of paths in each state in each financial year. The coloured area is the trouble: it "
                     "grows as paths fall onto the Age Pension or run short.")
         st.caption("Click a legend item to hide or show that state; the axis refits.")
-        draw(charts.states_chart(d.shares, d.marks))
+        draw_once(("states", id(run)), lambda: charts.states_chart(d.shares, d.marks))
         explain(f"Each path is in one state each financial year. **Ran out** holds from the first year with unpaid "
                 f"spending onward, even if the path later recovers (for example once super becomes accessible). **Full "
                 f"Age Pension** is a year paid at least {FULL_RATE_SHARE:.0%} of the maximum single rate, which happens "
@@ -252,7 +262,7 @@ def risk_tab(run):
                 "once, by the worst state it ever reached, so they are at least as large as the final year here.")
     with card("tiers"):
         chart_title("What each outcome looked like", "Medians across the paths in each outcome; today's dollars.")
-        table = tier_table(d)
+        table = once(("tier_table", id(run)), lambda: tier_table(d))
         st.dataframe(table, hide_index=True, width="stretch", height=fit(table), column_config={
             "Paths": st.column_config.NumberColumn(format="%d"),
             "Share of paths": percent_column("Share of paths"),
@@ -297,13 +307,13 @@ def spending_tab(run):
     e.metric("Bad case: lowest year's spending", compact(float(lowest.quantile(0.05))) if len(lowest) else "–",
              help="The 5th percentile, across paths, of each path's lowest full retired year of spending paid. One path "
                   "in twenty had a year at or below this.")
-    groups = group_spending(outcomes, d.groups)
+    groups = once(("group_spending", id(run)), lambda: group_spending(outcomes, d.groups))
     if len(groups):
         with card("groupspend"):
             chart_title("Average spending in retirement, by group of paths",
                         "Dot: the group's median path. Bar: its 10th to 90th percentile. The number after each name is "
                         "the paths in the group.")
-            draw(charts.group_spending_chart(groups))
+            draw_once(("group_spending_chart", id(run)), lambda: charts.group_spending_chart(groups))
             shown = groups.drop(columns="Kind").assign(Share=groups["Share"] * 100)
             with st.expander("The same figures as a table", icon=":material/table:"):
                 st.dataframe(shown, hide_index=True, width="stretch", height=fit(shown), column_config={
@@ -321,8 +331,9 @@ def spending_tab(run):
     if not rows.empty:
         with card("spendbands"):
             chart_title("Spending paid in each retired year", "Median, middle half and 90% of paths.")
-            draw(charts.band_chart(charts.quantile_bands(rows, "FY ending", "Spending paid"),
-                                   "Spending paid per year, today's dollars", color=MAGENTA, x="FY ending:Q", marks=d.marks))
+            draw_once(("spending_bands", id(run)), lambda: charts.band_chart(
+                charts.quantile_bands(rows, "FY ending", "Spending paid"), "Spending paid per year, today's dollars",
+                color=MAGENTA, x="FY ending:Q", marks=d.marks))
             explain("With fixed spending the band is flat until money runs short, and then it drops. With a "
                     "market-responsive rule the band widens as spending follows each path's markets: the rule trades a "
                     "lower risk of running out for spending that varies. Judge a rule on both: the outcomes above, and "
@@ -332,8 +343,9 @@ def spending_tab(run):
         with card("rates"):
             chart_title("Withdrawal rate in each retired year",
                         "Spending and tax paid, less Age Pension, over total wealth on 1 July.")
-            draw(charts.band_chart(charts.quantile_bands(retired, "FY ending", "Withdrawal rate"), "Withdrawal rate",
-                                   percent=True, color=MAGENTA, x="FY ending:Q", marks=d.marks))
+            draw_once(("withdrawal_bands", id(run)), lambda: charts.band_chart(
+                charts.quantile_bands(retired, "FY ending", "Withdrawal rate"), "Withdrawal rate", percent=True,
+                color=MAGENTA, x="FY ending:Q", marks=d.marks))
             explain(f"""
 **What it is.** For each financial year that starts after you retire, the money taken out of your wealth that year
 (spending paid plus personal and Division 296 tax paid, less any Age Pension received) divided by your **total**
@@ -383,16 +395,19 @@ def age_pension_tab(run):
             chart_title("Age Pension paid each year, among the paths receiving it",
                         "Median, middle half and 90% of the paths paid any Age Pension that year. Dashed line: the full "
                         "single rate.")
-            bands = charts.quantile_bands(paid, "FY ending", "Age Pension")
-            full = d.full_rate.rename_axis("FY ending").reset_index(name="Full rate")
-            full = full.loc[full["FY ending"].between(bands["FY ending"].min(), bands["FY ending"].max())]
-            full = charts.with_period(full)
-            line = alt.Chart(full).mark_line(color=INK, strokeDash=[5, 3], strokeWidth=1.5).encode(
-                x="FY ending:Q", y="Full rate:Q",
-                tooltip=[*charts.year_tooltip(),
-                         alt.Tooltip("Full rate:Q", title="Full single rate for the year", format="$,.0f")])
-            draw(alt.layer(charts.band_chart(bands, "Age Pension per year, today's dollars", color=YELLOW, x="FY ending:Q"),
-                           line))
+            def pension_bands():
+                bands = charts.quantile_bands(paid, "FY ending", "Age Pension")
+                full = d.full_rate.rename_axis("FY ending").reset_index(name="Full rate")
+                full = full.loc[full["FY ending"].between(bands["FY ending"].min(), bands["FY ending"].max())]
+                full = charts.with_period(full)
+                line = alt.Chart(full).mark_line(color=INK, strokeDash=[5, 3], strokeWidth=1.5).encode(
+                    x="FY ending:Q", y="Full rate:Q",
+                    tooltip=[*charts.year_tooltip(),
+                             alt.Tooltip("Full rate:Q", title="Full single rate for the year", format="$,.0f")])
+                return alt.layer(charts.band_chart(bands, "Age Pension per year, today's dollars", color=YELLOW,
+                                                   x="FY ending:Q"), line)
+
+            draw_once(("pension_bands", id(run)), pension_bands)
             explain("Only the paths paid some Age Pension in a year are counted in that year's bands; the *Risk over "
                     "time* tab shows how many that is. The full rate rises in today's dollars because its basic rate "
                     "is indexed to wages, which are assumed to grow faster than prices; a year can pay slightly more "
@@ -420,7 +435,7 @@ def age_pension_tab(run):
 def flows_tab(run):
     """Median money in and out each year across every calculated path, with the net change's middle half."""
     d = derived(run)
-    annual, outcomes = d.annual.copy(), d.outcomes
+    annual, outcomes = d.annual, d.outcomes
     columns = [c for c in annual.columns if c.startswith("Flow: ")]
     if not columns:
         return
@@ -436,48 +451,54 @@ def flows_tab(run):
     e.metric("Division 296: paths · median", affected(outcomes["Division 296 tax"]),
              help="Share of paths whose total super balance passed the large balance threshold (3 million dollars, "
                   "CPI-indexed), then the median tax among those paths.")
-    long = annual.melt(["Path", "FY ending"], value_vars=columns, var_name="Flow", value_name="AUD")
-    long["Flow"] = long["Flow"].str.replace("Flow: ", "", regex=False)
-    stats = long.groupby(["FY ending", "Flow"])["AUD"].quantile([0.25, 0.5, 0.75]).unstack().reset_index()
-    stats.columns = ["FY ending", "Flow", "P25", "Median", "P75"]
-    stats = stats.groupby("Flow").filter(lambda g: g[["P25", "Median", "P75"]].abs().max().max() > 1e-6)
-    stats = charts.with_period(stats)
-    net = annual.groupby("FY ending")["Net change in wealth"].quantile([0.25, 0.5, 0.75]).unstack().reset_index()
-    net.columns = ["FY ending", "P25", "Median", "P75"]
-    net = charts.with_period(net)
-    wealth = [c for c in ("Wealth at start of year", "Wealth at end of year") if c in annual]
-    if wealth:
-        net = net.merge(annual.groupby("FY ending")[wealth].median().reset_index(), on="FY ending")
-    order = [f for f in FLOW_COLOURS if f in set(stats["Flow"])]
-    x = alt.X("FY ending:Q", axis=charts.fy_axis(annual), scale=charts.fy_scale(annual))
-    additions = (annual.groupby("FY ending")["Added to outside investments"].median().reset_index(name="AUD")
-                 if "Added to outside investments" in annual else pd.DataFrame(columns=["FY ending", "AUD"]))
-    additions = charts.with_period(additions)
-    # The net change's middle half is in its tooltip, not drawn: in late years it is several times the bars' height
-    # and would flatten them.
-    domain = charts.flow_domain(stats, "Median", (net["Median"], additions["AUD"] if len(additions) else [0.0]))
-    bars = charts.flow_bars(stats, x, "Median", "Median per year, today's dollars", order, domain=domain,
-                            tooltip=[alt.Tooltip("Median:Q", format="$,.0f"),
-                                     alt.Tooltip("P25:Q", title="25th percentile", format="$,.0f"),
-                                     alt.Tooltip("P75:Q", title="75th percentile", format="$,.0f")])
-    line = alt.Chart(net).mark_line(color=INK, strokeWidth=2, point=alt.OverlayMarkDef(color=INK, size=30)).encode(
-        x=x, y="Median:Q", tooltip=[*charts.year_tooltip(),
-                                    *[alt.Tooltip(f"{c}:Q", title="Median wealth at start", format="$,.0f")
-                                      for c in wealth if c.endswith("start of year")],
-                                    alt.Tooltip("Median:Q", title="Median net change in wealth", format="$,.0f"),
-                                    alt.Tooltip("P25:Q", title="25th percentile", format="$,.0f"),
-                                    alt.Tooltip("P75:Q", title="75th percentile", format="$,.0f"),
-                                    *[alt.Tooltip(f"{c}:Q", title="Median wealth at end", format="$,.0f")
-                                      for c in wealth if c.endswith("end of year")]])
-    added = charts.additions_layer(additions, x)
-    layers = [bars, charts.zero_rule(), line] + ([added] if added is not None else [])
+
+    def typical():
+        long = annual.melt(["Path", "FY ending"], value_vars=columns, var_name="Flow", value_name="AUD")
+        long["Flow"] = long["Flow"].str.replace("Flow: ", "", regex=False)
+        stats = long.groupby(["FY ending", "Flow"])["AUD"].quantile([0.25, 0.5, 0.75]).unstack().reset_index()
+        stats.columns = ["FY ending", "Flow", "P25", "Median", "P75"]
+        stats = stats.groupby("Flow").filter(lambda g: g[["P25", "Median", "P75"]].abs().max().max() > 1e-6)
+        stats = charts.with_period(stats)
+        net = annual.groupby("FY ending")["Net change in wealth"].quantile([0.25, 0.5, 0.75]).unstack().reset_index()
+        net.columns = ["FY ending", "P25", "Median", "P75"]
+        net = charts.with_period(net)
+        wealth = [c for c in ("Wealth at start of year", "Wealth at end of year") if c in annual]
+        if wealth:
+            net = net.merge(annual.groupby("FY ending")[wealth].median().reset_index(), on="FY ending")
+        order = [f for f in FLOW_COLOURS if f in set(stats["Flow"])]
+        x = alt.X("FY ending:Q", axis=charts.fy_axis(annual), scale=charts.fy_scale(annual))
+        additions = (annual.groupby("FY ending")["Added to outside investments"].median().reset_index(name="AUD")
+                     if "Added to outside investments" in annual else pd.DataFrame(columns=["FY ending", "AUD"]))
+        additions = charts.with_period(additions)
+        # The net change's middle half is in its tooltip, not drawn: in late years it is several times the bars' height
+        # and would flatten them.
+        domain = charts.flow_domain(stats, "Median", (net["Median"], additions["AUD"] if len(additions) else [0.0]))
+        bars = charts.flow_bars(stats, x, "Median", "Median per year, today's dollars", order, domain=domain,
+                                tooltip=[alt.Tooltip("Median:Q", format="$,.0f"),
+                                         alt.Tooltip("P25:Q", title="25th percentile", format="$,.0f"),
+                                         alt.Tooltip("P75:Q", title="75th percentile", format="$,.0f")])
+        line = alt.Chart(net).mark_line(color=INK, strokeWidth=2, point=alt.OverlayMarkDef(color=INK, size=30)).encode(
+            x=x, y="Median:Q", tooltip=[*charts.year_tooltip(),
+                                        *[alt.Tooltip(f"{c}:Q", title="Median wealth at start", format="$,.0f")
+                                          for c in wealth if c.endswith("start of year")],
+                                        alt.Tooltip("Median:Q", title="Median net change in wealth", format="$,.0f"),
+                                        alt.Tooltip("P25:Q", title="25th percentile", format="$,.0f"),
+                                        alt.Tooltip("P75:Q", title="75th percentile", format="$,.0f"),
+                                        *[alt.Tooltip(f"{c}:Q", title="Median wealth at end", format="$,.0f")
+                                          for c in wealth if c.endswith("end of year")]])
+        added = charts.additions_layer(additions, x)
+        layers = [bars, charts.zero_rule(), line] + ([added] if added is not None else [])
+        chart = charts.with_milestones(alt.layer(*layers).properties(height=MEDIUM + 60), d.marks, "Position:Q")
+        return drawable(chart), added is not None
+
+    spec, has_added = once(("typical_year", id(run)), typical)
     with card("typical"):
         chart_title("Money in and out in a typical year",
                     f"The median across all {len(outcomes):,} paths of each flow in each year: money in above zero, money "
                     "out below.")
         legend([("Median net change in wealth", INK, "line"),
-                *([("Added to outside investments", charts.ADDED_COLOUR, "line")] if added is not None else [])])
-        draw(charts.with_milestones(alt.layer(*layers).properties(height=MEDIUM + 60), d.marks, "Position:Q"))
+                *([("Added to outside investments", charts.ADDED_COLOUR, "line")] if has_added else [])])
+        draw_specification(spec)
         explain("Each bar is the median across paths of that flow in that year. **Tax** adds income tax, the 15% "
                 "contributions tax, super fund tax and Division 296 tax; the yearly tables on the Paths page keep each "
                 "one. **Inflation** (grey) is the buying power your wealth lost that year: in today's dollars, wealth "
@@ -497,7 +518,7 @@ def tables_tab(run):
     with card("ranges"):
         chart_title("Outcome ranges", "Percentiles across the calculated paths. Each row is ranked on its own, so two "
                                       "rows' 5th percentiles usually come from different paths.")
-        ranges = percentile_table(outcomes, {
+        ranges = once(("outcome_ranges", id(run)), lambda: percentile_table(outcomes, {
             "Ending wealth": ("Ending wealth", "money"), "Ending wealth after tax owed": ("Ending wealth after tax owed", "money"),
             "Ending outside wealth": ("Ending outside wealth", "money"),
             "Ending super and pension": ("Ending super and pension", "money"),
@@ -512,26 +533,31 @@ def tables_tab(run):
             "First retired-year withdrawal rate": ("First retired-year withdrawal rate", "percent"),
             "Median withdrawal rate": ("Median withdrawal rate", "percent"),
             "Highest withdrawal rate": ("Highest withdrawal rate", "percent"),
-            "Largest fall in total wealth": ("Largest fall in wealth", "percent")})
+            "Largest fall in total wealth": ("Largest fall in wealth", "percent")}))
         st.dataframe(ranges, width="stretch", hide_index=True, height=fit(ranges))
     with card("everypath"):
         chart_title(f"Every path ({len(paths):,})", "Sorted from the worst ending wealth to the best. Path numbers are "
                                                     "positions in the shared draw sequence, not ranks.")
-        table = outcomes.drop(columns=["Ending wealth, nominal"], errors="ignore")
-        missing = paths.loc[paths["Status"] == "unsupported"]
-        table = pd.concat([table, missing], ignore_index=True) if len(missing) else table
-        ranks = ending_percentiles(outcomes)
-        front = ["Path", "Outcome", "Ending wealth percentile", "Ending wealth", "Average retired-year spending",
-                 "Age Pension received", "Age Pension years", "Spending shortfall"]
-        table.insert(1, "Ending wealth percentile", table["Path"].map(ranks))
-        table = table[front + [c for c in table.columns if c not in front and c != "Status"]]
-        table = table.sort_values("Ending wealth percentile", na_position="last")
         rates = ("First retired-year withdrawal rate", "Highest withdrawal rate", "Median withdrawal rate",
                  "Largest fall in wealth", "Starting withdrawal rate", "Deepest cut below start",
                  "Age Pension share of retired spending")
-        for field in rates:
-            if field in table:
-                table[field] = table[field] * 100
+
+        def every_path():
+            table = outcomes.drop(columns=["Ending wealth, nominal"], errors="ignore")
+            missing = paths.loc[paths["Status"] == "unsupported"]
+            table = pd.concat([table, missing], ignore_index=True) if len(missing) else table
+            ranks = ending_percentiles(outcomes)
+            front = ["Path", "Outcome", "Ending wealth percentile", "Ending wealth", "Average retired-year spending",
+                     "Age Pension received", "Age Pension years", "Spending shortfall"]
+            table.insert(1, "Ending wealth percentile", table["Path"].map(ranks))
+            table = table[front + [c for c in table.columns if c not in front and c != "Status"]]
+            table = table.sort_values("Ending wealth percentile", na_position="last")
+            for field in rates:
+                if field in table:
+                    table[field] = table[field] * 100
+            return table
+
+        table = once(("every_path", id(run)), every_path)
         money = ("Ending wealth", "Ending outside wealth", "Ending super and pension", "Ending wealth after tax owed",
                  "Tax owed at end", "Wealth at retirement", "Wealth when super accessible", "Spending paid",
                  "Spending shortfall", "Unpaid tax", "Personal tax assessed", "Fund tax", "Division 296 tax",
@@ -547,5 +573,6 @@ def tables_tab(run):
             **{field: money_column(field) for field in money},
             **{field: percent_column(field) for field in rates}})
         name = run.plan["plan"]["name"].lower().replace(" ", "-")
-        st.download_button("Download every path (CSV)", outcomes.to_csv(index=False), f"{name}-paths.csv", "text/csv",
+        st.download_button("Download every path (CSV)", once(("paths_csv", id(run)), lambda: outcomes.to_csv(index=False)),
+                           f"{name}-paths.csv", "text/csv",
                            key=key(result_key(run, "download_paths")), icon=":material/download:")

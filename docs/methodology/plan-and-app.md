@@ -502,6 +502,10 @@ strategy table's rows and adds:
 | Paths that reached the wealth target early | With a wealth target: the share of paths that retired before the latest age |
 | Largest fall in wealth: median and 10th percentile | The quantiles across paths of each path's deepest fall of wealth before loans below its previous high ([ADR 0060](../decisions/0060-largest-fall-in-wealth-before-loans.md)); the 10th percentile is a fall one path in ten exceeded |
 
+On the wealth chart the pointer is followed by one invisible strip for each month (as on the single-path chart,
+ADR 0056), and its hover box lists every compared result's median, and 10th percentile when shown, for that month
+([ADR 0065](../decisions/0065-keep-chart-specifications-and-hover-cells.md)).
+
 With a wealth target a fourth card, *When you retire*, draws for each portfolio the share of paths retired by each
 age (the stepped line of the Outcomes page's card), and the life-event marker on the wealth chart is the latest
 retirement age, since each portfolio has its own median date. Portfolio colours follow the portfolio's position in
@@ -514,6 +518,39 @@ one ticker list and therefore one sampled history. With a wealth target, portfol
 fund different numbers of retired years, so totals over retirement are not like for like.
 
 **Validation.** The tests named in ADR 0064; the real-data run and inspected plots recorded there.
+
+### How the results pages are drawn
+
+Decision: [ADR 0065](../decisions/0065-keep-chart-specifications-and-hover-cells.md), which extends
+[ADR 0056](../decisions/0056-stacked-path-chart-speed.md) from the single-path chart to every chart.
+
+**Purpose.** A click on a results page reruns the page's script. Without care every chart on the page is rebuilt
+and sent again, whatever was clicked.
+
+**Kept results.** `theme.once(key, make)` returns `make()` the first time `key` is seen and the kept value after
+that; `theme.draw_once(key, build)` does the same for a chart's finished specification and draws it. A key is a
+tuple of a name, the run's identity (`id(run)`) and every choice the result depends on, for example
+`("compare_wealth", column, id(run_1), id(run_2), id(run_3), low)`. The 120 most recently used keys are kept.
+`state.clear_result_caches` empties them, with the ledger, flow and market caches, whenever the results on screen
+are replaced. A redraw with an unchanged key sends an identical specification, and the browser then leaves the
+chart alone, zoom and legend clicks included.
+
+**From chart to browser** (`theme.drawable`). The chart becomes a dictionary without Altair's schema validation;
+the configuration (`theme.configuration`, worked out once) is added to the dictionary; each named table is
+converted to Arrow once (`theme.packed`), where Streamlit would convert it on every draw. A table with a list in a
+cell is written into the views and lookups that use it instead (`theme.inlined`), with plain dates as ISO text,
+because its lists do not reach the browser's chart as lists by Arrow. Validation is on when
+`FINANCIAL_SIMULATIONS_VALIDATE_CHARTS` is set, which `tests/conftest.py` does.
+
+**Derived tables.** `results.derived(run)` returns one `Derived` object for a run. Its tables (outcomes, yearly
+states and shares, groups, yearly flows, life-event marks, retirement summary) are each worked out the first time a
+page reads them.
+
+**Limitations.** A key that leaves out something the chart depends on shows a stale chart. An invalid chart fails
+in the browser and not in Python, so each chart needs a test that draws it. The first draw of a chart still takes
+Altair's build time.
+
+**Validation.** `tests/test_chart_speed.py`; the measurements and browser check recorded in ADR 0065.
 
 ### Method page
 
@@ -801,11 +838,26 @@ positions them.
      - **Speed.** The lines are one matplotlib PNG reduced to a 256-colour
        palette, cached in the session per result and axis range. Its left
        edge uses the shared `Date` field, so it lines up with the axes. The
-       browser draws only the median, the hovered path (quarterly points)
-       and yearly invisible pointer targets. Per-path tooltip facts are
-       joined in the browser with a lookup. The chart uses the canvas
-       renderer. Measured in the in-app browser on a 500-path run, a hover
-       took about 12 ms to handle;
+       browser draws only the median and the pointed path (quarterly
+       points), on the canvas renderer. Per-path tooltip facts are joined
+       in the browser with a lookup.
+     - **Pointing at a path**
+       ([ADR 0065](../decisions/0065-keep-chart-specifications-and-hover-cells.md),
+       `charts.hover_cells`). The plotted dates `d_j` are each 30 June and
+       the last date. Date `d_j` owns the time from halfway to `d_(j-1)` to
+       halfway to `d_(j+1)`, closed at the first and last plotted dates.
+       With `a(v) = v` on the linear axis and
+       `a(v) = sign(v) × ln(1 + |v| / 1000)` on the log axis (Vega's
+       symlog), the axis from $0 to its top is cut into 256 equal bands of
+       `a`, and the bands go on above the top to the highest drawn path. A
+       band on date `d_j` belongs to the drawn path `p` whose `a(wealth)`
+       on `d_j` is nearest the band's middle, and neighbouring bands of one
+       path are joined into one invisible cell. The pointer is always over
+       one cell, which names the path to highlight and carries its wealth
+       on `d_j`; the browser searches nothing. The path named is the
+       nearest in that year to within one band, under two pixels before
+       zooming. The highlighted line is sent as one row of quarterly values
+       for each drawn path and only the pointed path's row is unpacked;
    - every path's ending wealth, sorted. Hovering gives the exact value,
      the account split and any shortfall; labelled
      10th, median and 90th percentile lines; depleted paths in red;

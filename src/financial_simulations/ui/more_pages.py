@@ -4,7 +4,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import MUTED, PORTFOLIO_COLOURS
+from financial_simulations.reporting.palette import PORTFOLIO_COLOURS
 from financial_simulations.retirement.flows import milestones
 from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEASURES, OUTFLOWS, STRATEGY_COLOURS,
                                                                STRATEGY_NAMES, available_flows, comparison_table,
@@ -13,7 +13,7 @@ from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEA
 from financial_simulations.ui import charts
 from financial_simulations.ui.results import compared_portfolios, derived, header
 from financial_simulations.ui.state import compact, fit, percent_column, percentile_table, share, sticky, sticky_choice
-from financial_simulations.ui.theme import MEDIUM, card, chart_title, draw, explain, legend, page_title
+from financial_simulations.ui.theme import MEDIUM, card, chart_title, draw_once, explain, legend, once, page_title
 
 
 def strategy_scale(rules):
@@ -61,40 +61,118 @@ PORTFOLIO_WORDS = {
              "not come from one path."}
 
 
+def comparison_rows(runs, names, measures):
+    """The statistics table as shown: one formatted column for each compared result."""
+    table = comparison_table(runs, measures, {k: derived(run).outcomes for k, run in runs.items()})
+    return pd.DataFrame({"Measure": table["Measure"],
+                         **{names[k]: [measure_cell(v, kind) for v, kind in zip(table[k], table["Kind"])] for k in runs}})
+
+
+def ages_chart(ages, keys, names, colour, column, latest):
+    """The share of paths retired by each age, one stepped line for each compared result."""
+    labels = [names[k] for k in keys]
+    low = min(float(ages["Age"].min()), latest - 1.0) - 0.25
+    ages = pd.concat([pd.DataFrame({"Age": low, "Share retired": 0.0, column: keys}), ages], ignore_index=True)
+    ages[column] = ages[column].map(names)
+    drawn, _ = charts.toggle(alt.Chart(ages).mark_line(interpolate="step-after", strokeWidth=2).encode(
+        x=alt.X("Age:Q", scale=alt.Scale(domain=[low, latest + 0.25], nice=False), title="Age"),
+        y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
+                title="Share of paths retired by this age"),
+        color=colour, tooltip=[f"{column}:N", alt.Tooltip("Age:Q", format=".1f"),
+                               alt.Tooltip("Share retired:Q", format=".0%")]), column, labels, "portfolio_ages")
+    return drawn.properties(height=MEDIUM - 40)
+
+
+def wealth_chart(lines, names, colour, column, labels, low, marks, legend_key):
+    """Median wealth at each month end by compared result, with the 10th percentiles when ``low``; and its views.
+
+    Speed (ADR 0065): the chart is drawn on canvas, and the pointer is followed by one invisible strip for each
+    month whose tooltip lists every compared result (``charts.cursor_layers``). A nearest-point search needs a
+    hover target and a cell around it for every point, thousands of elements that took the browser seconds to build.
+    """
+    lines = lines.assign(**{column: lines[column].map(names)})
+    long = lines.melt(["Date", column], value_vars=["Median", "P10"] if low else ["Median"], var_name="Statistic",
+                      value_name="Wealth")
+    long["Statistic"] = long["Statistic"].map({"Median": "Median", "P10": "10th percentile"})
+    axis = charts.year_axis(long)
+
+    def x(field="Date"):
+        return alt.X(f"{field}:T", title=None, axis=axis)
+
+    drawn, visible = charts.toggle(alt.Chart(long).mark_line(strokeWidth=2).encode(
+        x=x(), color=colour, y=alt.Y("Wealth:Q", title="Total wealth, today's dollars", axis=charts.money_axis()),
+        strokeDash=alt.StrokeDash("Statistic:N", scale=alt.Scale(domain=["Median", "10th percentile"], range=[[1, 0], [6, 3]]),
+                                  legend=alt.Legend() if low else None)), column, labels, legend_key)
+    drawn = drawn.properties(name="compare_lines_0")
+    # One row for each month, with each result's figures side by side for the tooltip.
+    median = lines.pivot(index="Date", columns=column, values="Median")
+    months = pd.DataFrame({"Date": median.index, **{f"m{i}": median[label].to_numpy() for i, label in enumerate(labels)}})
+    tooltip = [alt.Tooltip(f"m{i}:Q", title=label + (": median" if low else ""), format="$,.0f")
+               for i, label in enumerate(labels)]
+    if low:
+        worst = lines.pivot(index="Date", columns=column, values="P10")
+        months = months.assign(**{f"p{i}": worst[label].to_numpy() for i, label in enumerate(labels)})
+        tooltip += [alt.Tooltip(f"p{i}:Q", title=f"{label}: 10th percentile", format="$,.0f")
+                    for i, label in enumerate(labels)]
+    months = charts.add_age(months)
+    cursor = alt.selection_point(name="compare_cursor", fields=["Date"], on="pointerover", clear="pointerout", empty=False)
+    hover = charts.cursor_layers(months, x, cursor, [alt.Tooltip("Date:T", title="Month", format="%b %Y"),
+                                                     *charts.age_tooltip(months), *tooltip],
+                                 months["Date"].iloc[0], months["Date"].iloc[-1])
+    # One flat layer: nesting a chart that owns a selection inside another layer duplicates its signals. Each
+    # selection belongs to its own layer only (see charts.path_story on Altair's lists of views).
+    chart = charts.zoomable(alt.layer(drawn, *charts.milestone_layers(marks), *hover).properties(
+        height=MEDIUM + 40, usermeta={"embedOptions": {"renderer": "canvas"}}))
+    return chart, {visible.name: ("compare_lines_",), cursor.name: ("cursor_targets_",)}
+
+
+def bars_chart(bars, keys, names, colour, column, flow, marks, legend_key):
+    """One flow's yearly median by compared result: a group of bars for each financial year."""
+    labels = [names[k] for k in keys]
+    width = 0.84 / len(keys)
+    position = {k: i for i, k in enumerate(keys)}
+    x0 = bars["FY ending"] - 0.42 + bars[column].map(position) * width
+    bars = bars.assign(x0=x0, x1=x0 + width * 0.88, **{column: bars[column].map(names)})  # a small gap between bars
+    bars = charts.with_period(bars)
+    outflow = flow in OUTFLOWS
+    chart, _ = charts.toggle(alt.Chart(bars).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+        x=alt.X("x0:Q", axis=charts.fy_axis(bars), scale=charts.fy_scale(bars)), x2="x1:Q",
+        y=alt.Y("Value:Q", title=f"Median {flow.lower()}" + (" paid" if outflow else "") + " per year, today's dollars",
+                axis=charts.money_axis()), y2=alt.datum(0), color=colour,
+        tooltip=[*charts.year_tooltip(), f"{column}:N", alt.Tooltip("Value:Q", title="Median", format="$,.0f")]),
+        column, labels, legend_key)
+    first, last = int(bars["FY ending"].min()) - 0.6, int(bars["FY ending"].max()) + 0.6
+    # Markers outside the years shown (retirement falls before the first full retired year) would sit on the axis.
+    inside = marks.loc[marks["Position"].between(first, last)] if not marks.empty else marks
+    return charts.with_milestones(alt.layer(chart, charts.zero_rule()).properties(height=MEDIUM), inside, "Position:Q")
+
+
 def comparison(runs, names, colours, marks, measures, words):
     """The table, wealth lines and yearly bars for compared strategies or portfolios.
 
     ``runs`` maps each key (a rule or a portfolio's name) to its result; ``names`` and ``colours`` are by key.
+
+    Speed (ADR 0065): each table and chart is worked out once for the results compared and the choices that change
+    it (``once``, ``draw_once``), so a click redraws only what it changed.
     """
     keys, column = list(runs), words["column"]
     labels = [names[k] for k in keys]
+    kept = (column, *[id(run) for run in runs.values()])  # what every table and chart here is worked out from
     with card("comparetable"):
-        table = comparison_table(runs, measures)
-        shown = pd.DataFrame({"Measure": table["Measure"],
-                              **{names[k]: [measure_cell(v, kind) for v, kind in zip(table[k], table["Kind"])]
-                                 for k in keys}})
+        shown = once(("compare_table", *kept), lambda: comparison_rows(runs, names, measures))
         st.dataframe(shown, width="stretch", hide_index=True, height=fit(shown),
                      column_config={"Measure": st.column_config.TextColumn("Measure", pinned=True, width="large")})
         explain(words["table"])
     colour = alt.Color(f"{column}:N", scale=alt.Scale(domain=labels, range=[colours[k] for k in keys]))
-    ages = retirement_age_lines(runs, column) if column == "Portfolio" else pd.DataFrame()
+    ages = (once(("compare_age_rows", *kept), lambda: retirement_age_lines(runs, column)) if column == "Portfolio"
+            else pd.DataFrame())
     if not ages.empty:
         with card("compareages"):
             latest = next(iter(runs.values())).plan["person"]["retirement_age"]
             chart_title("When you retire", "The share of paths retired by each age, one line per portfolio. Each path "
                                            "retires the day after its wealth first reaches the target, and at "
                                            f"{latest} at the latest.")
-            low = min(float(ages["Age"].min()), latest - 1.0) - 0.25
-            starts = pd.DataFrame({"Age": low, "Share retired": 0.0, column: keys})
-            ages = pd.concat([starts, ages], ignore_index=True)
-            ages[column] = ages[column].map(names)
-            drawn, _ = charts.toggle(alt.Chart(ages).mark_line(interpolate="step-after", strokeWidth=2).encode(
-                x=alt.X("Age:Q", scale=alt.Scale(domain=[low, latest + 0.25], nice=False), title="Age"),
-                y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
-                        title="Share of paths retired by this age"),
-                color=colour, tooltip=[f"{column}:N", alt.Tooltip("Age:Q", format=".1f"),
-                                       alt.Tooltip("Share retired:Q", format=".0%")]), column, labels, "portfolio_ages")
-            draw(drawn.properties(height=MEDIUM - 40))
+            draw_once(("compare_ages", *kept), lambda: ages_chart(ages, keys, names, colour, column, latest))
     with card("comparewealth"):
         left, right = st.columns([3, 1.4], vertical_alignment="center")
         with left:
@@ -103,27 +181,9 @@ def comparison(runs, names, colours, marks, measures, words):
         with right:
             low = st.toggle("Add the 10th percentile", key=sticky("compare_p10", False),
                             help="Dashed lines that 90% of paths stay above: bad markets.")
-        lines = wealth_lines(runs, column)
-        lines[column] = lines[column].map(names)
-        long = lines.melt(["Date", column], value_vars=["Median", "P10"] if low else ["Median"], var_name="Statistic",
-                          value_name="Wealth")
-        long["Statistic"] = long["Statistic"].map({"Median": "Median", "P10": "10th percentile"})
-        long = charts.add_age(long)
-        base = alt.Chart(long).encode(x=alt.X("Date:T", title=None, axis=charts.year_axis(long)), color=colour)
-        drawn, visible = charts.toggle(base.mark_line(strokeWidth=2).encode(
-            y=alt.Y("Wealth:Q", title="Total wealth, today's dollars", axis=charts.money_axis()),
-            strokeDash=alt.StrokeDash("Statistic:N", scale=alt.Scale(domain=["Median", "10th percentile"], range=[[1, 0], [6, 3]]),
-                                      legend=alt.Legend() if low else None)), column, labels, words["legend"])
-        drawn = drawn.properties(name="compare_lines_0")
-        hover = alt.selection_point(fields=["Date"], nearest=True, on="pointerover", empty=False, name="compare_hover")
-        targets = base.transform_filter(visible).mark_point(size=80, opacity=0).encode(
-            y="Wealth:Q", tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *charts.age_tooltip(long), f"{column}:N",
-                                   "Statistic:N", alt.Tooltip("Wealth:Q", format="$,.0f")]).add_params(hover)
-        rule = alt.Chart(long).mark_rule(color=MUTED).encode(x="Date:T").transform_filter(hover)
-        # One flat layer: nesting a chart that owns a selection inside another layer duplicates its signals. The
-        # legend selection belongs to the lines only (see charts.path_story on Altair's lists of views).
-        draw(charts.zoomable(alt.layer(drawn, targets, rule, *charts.milestone_layers(marks)).properties(height=MEDIUM + 40)),
-             views={visible.name: ("compare_lines_",)})
+        lines = once(("compare_wealth_rows", *kept), lambda: wealth_lines(runs, column))
+        draw_once(("compare_wealth", *kept, low),
+                  lambda: wealth_chart(lines, names, colour, column, labels, low, marks, words["legend"]))
         st.caption(words["wealth"])
     with card("compareyears"):
         flows = available_flows(runs)
@@ -135,28 +195,13 @@ def comparison(runs, names, colours, marks, measures, words):
                                 format_func=lambda f: f"{f} (withdrawals)" if f == "Spending" else f)
         with right:
             retired = st.toggle("Full retired years only", key=sticky("compare_retired", True), help=words["retired"])
-        bars = yearly_medians(runs, flow, retired, column)
+        bars = once(("compare_year_rows", *kept, flow, retired), lambda: yearly_medians(runs, flow, retired, column))
         if bars.empty:
             st.info("No full retired financial year falls inside the horizon, so there is nothing to compare year by "
                     "year. Raise *Years to simulate* (Plan, Assumptions).")
             return
-        width = 0.84 / len(keys)
-        position = {k: i for i, k in enumerate(keys)}
-        bars["x0"] = bars["FY ending"] - 0.42 + bars[column].map(position) * width
-        bars["x1"] = bars["x0"] + width * 0.88  # a small gap between neighbouring bars
-        bars[column] = bars[column].map(names)
-        bars = charts.with_period(bars)
-        outflow = flow in OUTFLOWS
-        chart, _ = charts.toggle(alt.Chart(bars).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
-            x=alt.X("x0:Q", axis=charts.fy_axis(bars), scale=charts.fy_scale(bars)), x2="x1:Q",
-            y=alt.Y("Value:Q", title=f"Median {flow.lower()}" + (" paid" if outflow else "") + " per year, today's dollars",
-                    axis=charts.money_axis()), y2=alt.datum(0), color=colour,
-            tooltip=[*charts.year_tooltip(), f"{column}:N", alt.Tooltip("Value:Q", title="Median", format="$,.0f")]),
-            column, labels, words["bars"])
-        first, last = int(bars["FY ending"].min()) - 0.6, int(bars["FY ending"].max()) + 0.6
-        # Markers outside the years shown (retirement falls before the first full retired year) would sit on the axis.
-        inside = marks.loc[marks["Position"].between(first, last)] if not marks.empty else marks
-        draw(charts.with_milestones(alt.layer(chart, charts.zero_rule()).properties(height=MEDIUM), inside, "Position:Q"))
+        draw_once(("compare_years", *kept, flow, retired),
+                  lambda: bars_chart(bars, keys, names, colour, column, flow, marks, words["bars"]))
         st.caption(words["years"])
 
 
@@ -215,9 +260,9 @@ def future_fan(run, names, marks):
         with right:
             selected = st.segmented_control("Portfolio", names, required=True, label_visibility="collapsed",
                                             key=sticky_choice("portfolio_result", names, names[0]))
-        fan = portfolios.paths.loc[portfolios.paths["Portfolio"] == selected]
-        draw(charts.band_chart(fan, "Growth of $100 in today's dollars · log scale", log=True,
-                               color=PORTFOLIO_COLOURS[selected], marks=marks))
+        draw_once(("market_fan", id(run), selected), lambda: charts.band_chart(
+            portfolios.paths.loc[portfolios.paths["Portfolio"] == selected], "Growth of $100 in today's dollars · log scale",
+            log=True, color=PORTFOLIO_COLOURS[selected], marks=marks))
         st.caption("Dark band: the middle half of paths. Light band: 90% of paths. Line: the median at each month.")
 
 
@@ -238,7 +283,7 @@ def markets_page(run):
                                     for t, w in plan[section]["weights"].items()])
             a, b = st.columns([1, 1.1], vertical_alignment="center")
             with a:
-                draw(charts.allocation_pie(weights, tickers))
+                draw_once(("market_weights", id(run), section), lambda: charts.allocation_pie(weights, tickers))
             with b:
                 legend([(f"{t} {w:.0%}", colours[t]) for t, w in zip(weights["Ticker"], weights["Weight"])])
                 stats = portfolios.summary.set_index("Portfolio").loc[title]
@@ -254,13 +299,15 @@ def markets_page(run):
                                          "log scale.")
         history = portfolios.historical
         names = list(dict.fromkeys(history["Portfolio"]))
-        draw(charts.zoomable(charts.toggle(alt.Chart(history).mark_line(strokeWidth=1.8).encode(
-            x=alt.X("Date:T", title=None, axis=charts.year_axis(history)),
-            y=alt.Y("Growth of 100:Q", scale=alt.Scale(type="log"), title="Growth of $100 · log scale",
-                    axis=charts.log_axis(float(history["Growth of 100"].min()), float(history["Growth of 100"].max()))),
-            color=alt.Color("Portfolio:N", scale=alt.Scale(domain=names, range=[PORTFOLIO_COLOURS[n] for n in names])),
-            tooltip=[alt.Tooltip("Date:T", format="%b %Y"), "Portfolio:N", alt.Tooltip("Growth of 100:Q", format="$,.0f")]
-        ).properties(height=MEDIUM), "Portfolio", names, "history")[0]))
+        draw_once(("market_history", id(run)), lambda: charts.zoomable(charts.toggle(
+            alt.Chart(history).mark_line(strokeWidth=1.8).encode(
+                x=alt.X("Date:T", title=None, axis=charts.year_axis(history)),
+                y=alt.Y("Growth of 100:Q", scale=alt.Scale(type="log"), title="Growth of $100 · log scale",
+                        axis=charts.log_axis(float(history["Growth of 100"].min()), float(history["Growth of 100"].max()))),
+                color=alt.Color("Portfolio:N", scale=alt.Scale(domain=names, range=[PORTFOLIO_COLOURS[n] for n in names])),
+                tooltip=[alt.Tooltip("Date:T", format="%b %Y"), "Portfolio:N",
+                         alt.Tooltip("Growth of 100:Q", format="$,.0f")]
+            ).properties(height=MEDIUM), "Portfolio", names, "history")[0]))
         st.dataframe(summary.drop(columns=["First", "Last"]), width="stretch", hide_index=True, column_config={
             "CAGR": percent_column("CAGR", "Compound annual growth rate of the whole portfolio over the full shared history."),
             "Volatility": percent_column("Volatility", "Standard deviation of daily portfolio returns times √252."),
@@ -287,20 +334,26 @@ def markets_page(run):
         chart_title("How the simulated paths differ", f"{plan['market']['paths']:,} paths; dashed lines are medians.")
         a, b = st.columns(2, gap="medium")
         with a:
-            draw(charts.overlay_histogram(outcomes, "Annualised growth", "Growth per year after inflation", series=tuple(names)))
+            draw_once(("market_growth", id(run)), lambda: charts.overlay_histogram(
+                outcomes, "Annualised growth", "Growth per year after inflation", series=tuple(names)))
         with b:
-            draw(charts.overlay_histogram(outcomes, "Maximum drawdown", "Deepest fall from a peak", series=tuple(names)))
-        table = []
-        for title in names:
-            part = outcomes.loc[outcomes["Portfolio"] == title]
-            t = percentile_table(part, {"Ending value of $100 (today's dollars)": ("Terminal growth of 100", "money"),
-                                        "Annualised growth after inflation": ("Annualised growth", "percent"),
-                                        "Annualised volatility": ("Annualised volatility", "percent"),
-                                        "Maximum drawdown": ("Maximum drawdown", "percent"),
-                                        "Longest drawdown (years)": ("Longest drawdown (years)", "number")})
-            t.insert(0, "Portfolio", title)
-            table.append(t)
-        table = pd.concat(table)
+            draw_once(("market_falls", id(run)), lambda: charts.overlay_histogram(
+                outcomes, "Maximum drawdown", "Deepest fall from a peak", series=tuple(names)))
+
+        def percentiles():
+            table = []
+            for title in names:
+                part = outcomes.loc[outcomes["Portfolio"] == title]
+                t = percentile_table(part, {"Ending value of $100 (today's dollars)": ("Terminal growth of 100", "money"),
+                                            "Annualised growth after inflation": ("Annualised growth", "percent"),
+                                            "Annualised volatility": ("Annualised volatility", "percent"),
+                                            "Maximum drawdown": ("Maximum drawdown", "percent"),
+                                            "Longest drawdown (years)": ("Longest drawdown (years)", "number")})
+                t.insert(0, "Portfolio", title)
+                table.append(t)
+            return pd.concat(table)
+
+        table = once(("market_percentiles", id(run)), percentiles)
         st.dataframe(table, width="stretch", hide_index=True, height=fit(table))
         st.caption("Read across a row: 5% of paths fall below the 5th-percentile value, half below the median. For "
                    "drawdowns the 5th percentile is the severe end.")

@@ -2,7 +2,7 @@
 plan-in-brief text."""
 
 from datetime import date
-from types import SimpleNamespace
+from functools import cached_property
 
 import streamlit as st
 
@@ -16,26 +16,65 @@ from financial_simulations.ui.state import key, sticky_choice
 from financial_simulations.ui.theme import empty_state, page_title
 
 
+class Derived:
+    """One result's outcome tiers, yearly states, path groups and life events.
+
+    Each table is worked out the first time a page asks for it, so a page pays only for what it shows: the Compare
+    page needs every compared result's outcome tiers but not its yearly states or path groups.
+    """
+
+    def __init__(self, run):
+        self.run = run  # held, so ``id(run)`` stays this result's own while its tables are kept
+        daily = run.result.daily
+        self.born = date.fromisoformat(run.plan["person"]["date_of_birth"])
+        self.start, self.end = daily.index[0].date(), daily.index[-1].date()
+        self.end_age = age_on(self.born, self.end)
+        self.start_wealth = float(daily["total"].iloc[0])
+
+    @cached_property
+    def full_rate(self):
+        return full_age_pension_by_year(self.run.plan)
+
+    @cached_property
+    def outcomes(self):
+        return path_outcomes(self.run.retirement_paths, self.run.retirement_annual, self.full_rate)
+
+    @cached_property
+    def states(self):
+        return yearly_states(self.outcomes, self.run.retirement_annual, self.full_rate)
+
+    @cached_property
+    def shares(self):
+        return state_shares(self.states)
+
+    @cached_property
+    def groups(self):
+        return path_groups(self.outcomes)
+
+    @cached_property
+    def annual(self):
+        return fold_tax_columns(self.run.retirement_annual)
+
+    @cached_property
+    def marks(self):
+        # With a wealth target the retirement date differs by path: the marker is the paths' median (ADR 0063).
+        return milestones(self.run.plan, self.start, self.end,
+                          median_retirement(self.run.plan, self.run.retirement_paths), typical=True)
+
+    @cached_property
+    def retirement(self):
+        return retirement_ages(self.run.plan, self.run.retirement_paths)
+
+    @cached_property
+    def pension_from(self):
+        return birthday(self.born.isoformat(), load_ruleset("2026-27")["age_pension_age"])
+
+
 def derived(run):
-    """One strategy's outcome tiers, yearly states, path groups and life events, worked out once per run."""
+    """The ``Derived`` tables of one result, kept until the results change."""
     cache = st.session_state.setdefault("derived", {})
     if id(run) not in cache:
-        full_rate = full_age_pension_by_year(run.plan)
-        outcomes = path_outcomes(run.retirement_paths, run.retirement_annual, full_rate)
-        states = yearly_states(outcomes, run.retirement_annual, full_rate)
-        daily = run.result.daily
-        born = date.fromisoformat(run.plan["person"]["date_of_birth"])
-        annual = fold_tax_columns(run.retirement_annual)
-        cache[id(run)] = SimpleNamespace(
-            full_rate=full_rate, outcomes=outcomes, states=states, shares=state_shares(states),
-            groups=path_groups(outcomes), annual=annual, born=born,
-            start=daily.index[0].date(), end=daily.index[-1].date(), end_age=age_on(born, daily.index[-1].date()),
-            start_wealth=float(daily["total"].iloc[0]),
-            # With a wealth target the retirement date differs by path: the marker is the paths' median (ADR 0063).
-            marks=milestones(run.plan, daily.index[0].date(), daily.index[-1].date(),
-                             median_retirement(run.plan, run.retirement_paths), typical=True),
-            retirement=retirement_ages(run.plan, run.retirement_paths),
-            pension_from=birthday(born.isoformat(), load_ruleset("2026-27")["age_pension_age"]))
+        cache[id(run)] = Derived(run)
     return cache[id(run)]
 
 

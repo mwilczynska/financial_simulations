@@ -70,6 +70,7 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0062](0062-skip-quiet-days-and-branch-at-retirement.md) | 2026-12-05 | Accepted; implemented and tested | The daily ledger is kept and made faster with every result unchanged: days with nothing scheduled run only interest, returns and valuations; compared strategies share the days before retirement; parcels are ranked in arrays; a fingerprint script checks that no output changed |
 | [0063](0063-retire-at-a-wealth-target.md) | 2026-12-05 | Accepted; implemented and tested | Optional wealth target: retirement is the day after wealth in today's dollars first closes at or above it, found on each path, and the retirement age at the latest; results show when the paths retired |
 | [0064](0064-compare-portfolios-on-shared-paths.md) | 2026-12-05 | Accepted; implemented and tested | A plan can name up to five other portfolios; each runs on the same market paths with every other input unchanged, and the Compare page and PNG plots set them side by side |
+| [0065](0065-keep-chart-specifications-and-hover-cells.md) | 2026-12-05 | Accepted; implemented and tested | Every chart's specification is kept until its inputs change and built without validation or chart copies; tables are converted for sending once; the Compare wealth chart and the all-paths chart follow the pointer with strips and cells instead of a nearest-point search |
 
 ## When to write a record
 

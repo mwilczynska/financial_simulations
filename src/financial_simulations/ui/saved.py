@@ -9,7 +9,7 @@ import streamlit as st
 from financial_simulations.retirement.saved_runs import (DEFAULT_ROOT, SavedRunError, code_changed, estimate_bytes,
                                                          list_saved_runs, load_run, save_run, saved_folder)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
-from financial_simulations.ui.state import calculation_cores, load_into_session, plural
+from financial_simulations.ui.state import calculation_cores, clear_result_caches, load_into_session, plural
 
 
 def size(count):
@@ -58,7 +58,7 @@ def save_requested_results():
             # The results on screen were opened from the folder just replaced: open the new save in their place, so
             # stored ledgers are read from files that exist.
             st.session_state.result = load_run(folder)
-            st.session_state.ledger_cache, st.session_state.derived = {}, {}
+            clear_result_caches()
             st.session_state.saved_code_changed = False
     except (OSError, SavedRunError) as exc:
         st.error(f"The results could not be saved: {exc}")
@@ -74,8 +74,6 @@ def open_saved(row):
     load_into_session(copy.deepcopy(run.plan), f"Opened saved results from {when(row['saved_at'])}.")
     st.session_state.plan_file = None
     st.session_state.result = run
-    st.session_state.ledger_cache, st.session_state.derived = {}, {}
-    st.session_state.pop("paths_image_cache", None)
     st.session_state.saved_code_changed = code_changed(row["code"])
     st.session_state.page = "Outcomes"
 

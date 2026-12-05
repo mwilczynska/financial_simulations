@@ -23,8 +23,8 @@ from financial_simulations.ui import charts, inputs, method_page, more_pages, ou
 from financial_simulations.ui import saved as saved_results
 from financial_simulations.ui.charts import SHOWN_PATHS, shown_paths  # noqa: F401
 from financial_simulations.ui.results import no_results
-from financial_simulations.ui.state import (PLANS_DIR, affected, cached_market, calculation_cores, keep_sticky, key,  # noqa: F401
-                                            load_into_session, ordinal)
+from financial_simulations.ui.state import (PLANS_DIR, affected, cached_market, calculation_cores,  # noqa: F401
+                                            clear_result_caches, keep_sticky, key, load_into_session, ordinal)
 from financial_simulations.ui.theme import apply_styles
 
 
@@ -68,12 +68,12 @@ def run_requested_plan():
         return
     try:
         st.session_state.result = run_with_progress(valid)
-        st.session_state.ledger_cache, st.session_state.derived = {}, {}
-        st.session_state.pop("paths_image_cache", None)
+        clear_result_caches()
         st.session_state.page = "Outcomes"
         st.session_state.flash = "Run complete."
     except (UnsupportedRule, PlanError, ValueError, ArithmeticError) as exc:
         st.session_state.result = None
+        clear_result_caches()
         st.error(f"The plan cannot run as specified: {exc}")
 
 
@@ -206,6 +206,7 @@ def main():
     run = st.session_state.result
     if run is not None and not hasattr(run, "variants"):  # the newest PlanRun field; an old server's modules lack it
         st.session_state.result = run = None
+        clear_result_caches()
     compared = run is not None and (len(run.strategies or {}) > 1 or len(run.variants or {}) > 1)
     pages = [name for name in PAGES if name != "Compare" or compared]
     page = top_bar(plan, valid, pages)

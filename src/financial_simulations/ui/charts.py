@@ -90,12 +90,16 @@ def add_age(frame, field="Date"):
     born = BORN["date"]
     if born is None or field not in frame:
         return frame
+
+    def age(value):
+        day = date(int(value), 6, 30) if field == "FY ending" else pd.Timestamp(value).date()
+        return age_on(born, day) if day >= born else None
+
+    # A long table repeats each date for every series or path, so the age is worked out once for each date.
+    codes, values = pd.factorize(frame[field])
+    ages = [age(value) for value in values]
     frame = frame.copy()
-    if field == "FY ending":
-        days = [date(int(y), 6, 30) for y in frame[field]]
-    else:
-        days = [pd.Timestamp(d).date() for d in frame[field]]
-    frame["Age"] = [age_on(born, d) if d >= born else None for d in days]
+    frame["Age"] = [ages[code] for code in codes]
     return frame
 
 
@@ -260,6 +264,7 @@ def paths_image(paths, by_tier, first, last, top, wide):
     import base64
     import io
 
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.collections import LineCollection
     from matplotlib.figure import Figure
     from PIL import Image
@@ -275,36 +280,93 @@ def paths_image(paths, by_tier, first, last, top, wide):
         # Vega's symlog with constant C maps y to sign(y) * log1p(|y| / C); reproduce it so pixels line up.
         return np.sign(values) * np.log1p(np.abs(values) / 1000) if wide else values
 
-    groups = dict(tuple(paths.groupby("Path", sort=False)))
+    # Every row's point at once, then split by path in each path's own row order.
+    # Timedelta division, not raw integers: pandas may store the dates in microseconds rather than nanoseconds.
+    points = np.column_stack((((pd.to_datetime(paths["Date"]) - first) / span).to_numpy(dtype=float),
+                              transform(paths["Total wealth"].to_numpy(dtype=float))))
+    codes, names = pd.factorize(paths["Path"])
+    lines = dict(zip(names, np.split(points[np.argsort(codes, kind="stable")], np.cumsum(np.bincount(codes))[:-1])))
     for tier in TIERS:
         chosen = by_tier.get(tier, [])
         width, few, many = TIER_LINES[tier]
         # About 45 overlapping lines reach full darkness, so a large group is drawn lighter and does not hide the rest.
         alpha = float(np.clip(45 * few / max(len(chosen), 1), many, few))
-        # Timedelta division, not raw integers: pandas may store the dates in microseconds rather than nanoseconds.
-        segments = [np.column_stack((((pd.to_datetime(groups[p]["Date"]) - first) / span).to_numpy(dtype=float),
-                                     transform(groups[p]["Total wealth"].to_numpy()))) for p in chosen]
+        segments = [lines[p] for p in chosen]
         if segments:
             ax.add_collection(LineCollection(segments, colors="#3d3d3d" if tier == TIERS[0] else TIER_COLOURS[tier],
                                              linewidths=width, alpha=alpha))
     ax.set_xlim(0, 1)
     ax.set_ylim(transform(np.array([0.0]))[0], transform(np.array([top]))[0])
-    rendered = io.BytesIO()
-    fig.savefig(rendered, format="png", transparent=True)
+    # Drawn straight to pixels: saving a PNG only to read it back for the palette step took as long as drawing.
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    rendered = Image.frombuffer("RGBA", canvas.get_width_height(), canvas.buffer_rgba(), "raw", "RGBA", 0, 1)
     # A 256-colour palette keeps the transparency and is several times smaller than full-colour RGBA.
-    rendered.seek(0)
     buffer = io.BytesIO()
-    Image.open(rendered).quantize(256, method=Image.Quantize.FASTOCTREE).save(buffer, format="png", optimize=True)
+    rendered.quantize(256, method=Image.Quantize.FASTOCTREE).save(buffer, format="png", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+HOVER_BANDS = 256  # bands of the wealth axis for the all-paths chart's hover: under two pixels each, unzoomed
+
+
+def hover_cells(wealth, first, last, top, log, bands=HOVER_BANDS):
+    """Hover targets for many paths: in each plotted year, the stretches of the wealth axis nearest each path.
+
+    ``wealth`` has a row for each plotted date and a column for each drawn path. A date owns the time from halfway
+    to the date before to halfway to the date after (``first`` and ``last`` close the two ends). The axis from $0 to
+    ``top`` is cut into ``bands`` equal bands as it is drawn (``log``: Vega's symlog with constant 1,000), and the
+    bands go on above ``top`` to the highest path (at most twenty times as many). Each band belongs to the path
+    whose wealth on that date is nearest its middle, and neighbouring bands of one path are joined. Returns one row
+    for each joined stretch: From, To, Low, High, Path, Date and that path's Total wealth on the date.
+
+    The browser then needs no nearest-point search: the pointer is over exactly one cell. A search needs a target
+    and a cell around it for every point of every path, and took most of a second each time the chart was drawn.
+    """
+    def to_axis(values):
+        return np.sign(values) * np.log1p(np.abs(values) / 1000) if log else values
+
+    def from_axis(values):
+        return np.sign(values) * 1000 * np.expm1(np.abs(values)) if log else values
+
+    dates = pd.DatetimeIndex(wealth.index)
+    middles = dates[:-1] + (dates[1:] - dates[:-1]) / 2
+    begins, ends = [pd.Timestamp(first), *middles], [*middles, pd.Timestamp(last)]
+    values, paths = wealth.to_numpy(dtype=float), wealth.columns.to_numpy()
+    placed = to_axis(values)
+    low = min(0.0, float(np.nanmin(placed)))
+    step = (float(to_axis(np.float64(top))) - low) / bands or 1.0
+    count = int(np.clip(np.ceil((float(np.nanmax(placed)) - low) / step) + 1, bands, 20 * bands))
+    edges = low + step * np.arange(count + 1)
+    middle = (edges[:-1] + edges[1:]) / 2
+    parts = []
+    for j in range(len(dates)):
+        known = np.flatnonzero(~np.isnan(placed[j]))
+        if not len(known):
+            continue
+        order = known[np.argsort(placed[j, known], kind="stable")]
+        ranked = placed[j, order]
+        if len(ranked) > 1:
+            above = np.searchsorted(ranked, middle).clip(1, len(ranked) - 1)
+            nearest = np.where(middle - ranked[above - 1] <= ranked[above] - middle, above - 1, above)
+        else:
+            nearest = np.zeros(count, dtype=int)
+        starts = np.flatnonzero(np.r_[True, nearest[1:] != nearest[:-1]])
+        chosen = order[nearest[starts]]
+        parts.append(pd.DataFrame({"From": begins[j], "To": ends[j], "Low": from_axis(edges[starts]).round(2),
+                                   "High": from_axis(edges[np.r_[starts[1:], count]]).round(2), "Path": paths[chosen],
+                                   "Date": dates[j], "Total wealth": values[j, chosen]}))
+    return pd.concat(parts, ignore_index=True)
 
 
 def all_paths_chart(paths, marks, outcomes, shown=TIERS, cache_key=None, log=True, height=TALL):
     """Many paths' total wealth, coloured by outcome tier.
 
     Speed: the drawn lines are one server-rendered image, cached per result and choice, so the browser never draws
-    hundreds of lines. Hover data are the drawn paths only, quarterly for the highlighted line and yearly for the
-    pointer targets, and the chart uses the canvas renderer. Returns the chart, the number of paths drawn by tier
-    and the number of paths clipped off a linear axis.
+    hundreds of lines, and the chart uses the canvas renderer. The pointer is over one of a few thousand invisible
+    cells, each naming the drawn path nearest it in that year (``hover_cells``, ADR 0065); the highlighted line is
+    sent as one row of quarterly values for each drawn path, and only the pointed path's row is unpacked in the
+    browser. Returns the chart, the number of paths drawn by tier and the number of paths clipped off a linear axis.
     """
     tier_of = outcomes.set_index("Path")["Outcome"]
     medians = paths.groupby("Date")["Total wealth"].median()  # from every path, drawn or not
@@ -346,19 +408,24 @@ def all_paths_chart(paths, marks, outcomes, shown=TIERS, cache_key=None, log=Tru
                  alt.Tooltip("Total wealth:Q", title="Median of all paths", format="$,.0f")])
     layers = [lines, median]
     if len(drawn):
-        hover = alt.selection_point(fields=["Path"], on="pointerover", nearest=True, clear="pointerout", empty=False,
-                                    name="path_hover")
-        # Compact hover data: dates as plain strings, whole dollars, and per-path facts joined in the browser.
+        hover = alt.selection_point(fields=["Path"], on="pointerover", clear="pointerout", empty=False, name="path_hover")
         dates = pd.to_datetime(drawn["Date"])
-
-        def compact_rows(frame):
-            return frame.assign(Date=pd.to_datetime(frame["Date"]).dt.strftime("%Y-%m-%d"),
-                                **{"Total wealth": frame["Total wealth"].round()})
-
-        quarterly = compact_rows(drawn.loc[dates.dt.month.isin([3, 6, 9, 12]) | (dates == dates.max()) | (dates == dates.min())])
-        highlight = alt.Chart(quarterly).transform_filter(hover).mark_line(strokeWidth=3, color=INK, clip=True).encode(
-            x=x, y=y, detail="Path:N")
-        yearly = compact_rows(add_age(drawn.loc[(dates.dt.month == 6) | (dates == dates.max())]))
+        # The highlighted line: one row for each path holding its quarterly wealth in whole dollars. The browser
+        # keeps the pointed path's row, unpacks it and dates each value from the one list of dates in a parameter.
+        quarterly = drawn.loc[dates.dt.month.isin([3, 6, 9, 12]) | (dates == dates.max()) | (dates == dates.min())]
+        quarterly = quarterly.pivot(index="Date", columns="Path", values="Total wealth")
+        quarters = alt.param(name="path_quarters", value=[d.strftime("%Y-%m-%d") for d in pd.DatetimeIndex(quarterly.index)])
+        rows = pd.DataFrame({"Path": quarterly.columns,
+                             "w": [[None if pd.isna(v) else int(round(v)) for v in quarterly[p]] for p in quarterly.columns]})
+        highlight = (alt.Chart(rows).transform_filter(hover).transform_flatten(["w"], as_=["Total wealth"])
+                     .transform_window(row="row_number()")
+                     .transform_calculate(Date="toDate(path_quarters[datum.row - 1])")
+                     .mark_line(strokeWidth=3, color=INK, clip=True).encode(x=x, y=y, detail="Path:N").add_params(quarters))
+        yearly = drawn.loc[(dates.dt.month == 6) | (dates == dates.max())]
+        cells = hover_cells(yearly.pivot(index="Date", columns="Path", values="Total wealth"), first, last, top, wide)
+        cells = add_age(cells)
+        cells = cells.assign(**{field: pd.to_datetime(cells[field]).dt.strftime("%Y-%m-%d") for field in ("Date", "From", "To")},
+                             **{"Total wealth": cells["Total wealth"].round()})
         facts = [("Outcome", None, "Outcome"), ("Ending wealth", "$,.0f", "Ending wealth"),
                  ("Average retired-year spending", "$,.0f", "Average spending per retired year"),
                  ("Age Pension received", "$,.0f", "Age Pension received"), ("Age Pension first paid", None, "Age Pension first paid"),
@@ -366,15 +433,16 @@ def all_paths_chart(paths, marks, outcomes, shown=TIERS, cache_key=None, log=Tru
         facts = [f for f in facts if f[0] in outcomes]
         info = outcomes.loc[outcomes["Path"].isin(drawn_paths), ["Path", *[f[0] for f in facts]]]
         info = info.assign(**{f[0]: info[f[0]].round() for f in facts if f[1]})
-        points = alt.Chart(yearly).transform_lookup(
+        targets = alt.Chart(cells).transform_lookup(
             lookup="Path", from_=alt.LookupData(info, "Path", [c for c in info.columns if c != "Path"])
-        ).mark_point(opacity=0, size=80, clip=True).encode(
-            x=x, y=y,
-            tooltip=[alt.Tooltip("Path:N", title="Path"), alt.Tooltip("Date:T", format="%b %Y"), *age_tooltip(yearly),
+        ).mark_rect(opacity=0, clip=True).encode(
+            x=alt.X("From:T", title=None, axis=x["axis"], scale=x["scale"]), x2="To:T",
+            y=alt.Y("Low:Q", scale=y_scale, title=y_title, axis=y_axis), y2="High:Q",
+            tooltip=[alt.Tooltip("Path:N", title="Path"), alt.Tooltip("Date:T", format="%b %Y"), *age_tooltip(cells),
                      alt.Tooltip("Total wealth:Q", title="Wealth on this date", format="$,.0f"),
                      *[alt.Tooltip(f"{name}:Q", format=fmt, title=title) if fmt else alt.Tooltip(f"{name}:N", title=title)
                        for name, fmt, title in facts]]).add_params(hover)
-        layers += [highlight, points]
+        layers += [highlight, targets]
         # A marker where each drawn path first ran short, and where each first received the Age Pension.
         for field, tiers, mark in (("First shortfall", (TIERS[3],), {"shape": "cross", "size": 80, "color": TIER_COLOURS[TIERS[3]]}),
                                    ("Age Pension first paid", (TIERS[1], TIERS[2]), {"shape": "circle", "size": 26})):

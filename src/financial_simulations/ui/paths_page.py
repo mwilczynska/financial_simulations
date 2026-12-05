@@ -20,7 +20,7 @@ from financial_simulations.ui import charts
 from financial_simulations.ui.results import derived, header, kept_tabs, path_marks
 from financial_simulations.ui.state import (affected, compact, fit, key, money_column, ordinal, percent_column, plural,
                                             result_key, share, sticky, sticky_choice)
-from financial_simulations.ui.theme import SHORT, card, chart_title, draw, draw_specification, explain, specification
+from financial_simulations.ui.theme import SHORT, card, chart_title, draw_once, draw_specification, drawable, explain
 
 
 def selected_ledger(run, path):
@@ -239,7 +239,7 @@ def story_chart(view, states, build):
     if kept not in cache:
         if len(cache) >= 6:
             cache.clear()
-        cache[kept] = specification(*build())
+        cache[kept] = drawable(*build())
     draw_specification(cache[kept])
 
 
@@ -378,7 +378,7 @@ def path_story(run, d, path, result, daily):
 
 
 @st.fragment
-def path_moves(run, d, result, daily, marks):
+def path_moves(run, d, path, result, daily, marks):
     household, moves, _ = path_flow_frames(run, result, daily)
     x = alt.X("FY ending:Q", axis=charts.fy_axis(household), scale=charts.fy_scale(household))
     if moves.empty:
@@ -397,13 +397,18 @@ def path_moves(run, d, result, daily, marks):
             st.markdown(f"**{account}**")
             state = legend_controls(name, flows)
             # A fixed colour domain keeps hidden flows in the legend so they can be shown again.
-            chart, _ = charts.hideable(alt.Chart(part).mark_bar(size=12, stroke="#ffffff", strokeWidth=0.6).encode(
-                x=x, y=alt.Y("sum(AUD):Q", title="Today's dollars", axis=charts.money_axis()),
-                color=alt.Color("Flow:N", scale=alt.Scale(domain=flows, range=list(BOLD_SERIES[:len(flows)])),
-                                legend=alt.Legend(symbolType="square")),
-                tooltip=[*charts.year_tooltip(), "Flow:N", alt.Tooltip("AUD:Q", format="$,.0f")]),
-                "Flow", flows, state, name)
-            draw(charts.with_milestones(alt.layer(chart, charts.zero_rule()).properties(height=SHORT), marks, "Position:Q"))
+
+            def bars(part=part, flows=flows, state=state, name=name):
+                chart, _ = charts.hideable(alt.Chart(part).mark_bar(size=12, stroke="#ffffff", strokeWidth=0.6).encode(
+                    x=x, y=alt.Y("sum(AUD):Q", title="Today's dollars", axis=charts.money_axis()),
+                    color=alt.Color("Flow:N", scale=alt.Scale(domain=flows, range=list(BOLD_SERIES[:len(flows)])),
+                                    legend=alt.Legend(symbolType="square")),
+                    tooltip=[*charts.year_tooltip(), "Flow:N", alt.Tooltip("AUD:Q", format="$,.0f")]),
+                    "Flow", flows, state, name)
+                return charts.with_milestones(alt.layer(chart, charts.zero_rule()).properties(height=SHORT), marks,
+                                              "Position:Q")
+
+            draw_once((name, id(run), path, tuple(state["hidden"]), state["count"]), bars)
         explain("Outside investments receive your leftover pay and are sold to pay spending and tax; super receives "
                 "contributions (after the 15% tax), pays fund tax and moves into the pension; the pension pays you at "
                 "least the yearly minimum.")
@@ -488,7 +493,7 @@ def path_view(run, d, path, ranks):
             path_story(run, d, path, result, daily)
     if tabs[1].open:
         with tabs[1]:
-            path_moves(run, d, result, daily, path_marks(run, d, result))
+            path_moves(run, d, path, result, daily, path_marks(run, d, result))
     if tabs[2].open:
         with tabs[2]:
             yearly_table(run, d, result, start)

@@ -112,10 +112,14 @@ def portfolio_measures(plan: dict) -> tuple:
     return (*(RETIREMENT_MEASURES if plan["person"].get("retire_at_wealth") else ()), *MEASURES, *FALL_MEASURES)
 
 
-def comparison_table(strategies: dict, measures=MEASURES) -> pd.DataFrame:
-    """One row per measure, one column per strategy (by rule) or portfolio (by name), plus the measure's kind."""
-    outcomes = {rule: path_outcomes(run.retirement_paths, run.retirement_annual, full_age_pension_by_year(run.plan))
-                for rule, run in strategies.items()}
+def comparison_table(strategies: dict, measures=MEASURES, outcomes: dict | None = None) -> pd.DataFrame:
+    """One row per measure, one column per strategy (by rule) or portfolio (by name), plus the measure's kind.
+
+    ``outcomes`` gives each result's ``path_outcomes`` table when the caller already has it.
+    """
+    if outcomes is None:
+        outcomes = {rule: path_outcomes(run.retirement_paths, run.retirement_annual, full_age_pension_by_year(run.plan))
+                    for rule, run in strategies.items()}
     rows = []
     for measure, kind, how in measures:
         rows.append({"Measure": measure, "Kind": kind,

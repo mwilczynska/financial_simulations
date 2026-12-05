@@ -63,10 +63,23 @@ def result_key(run, name):
     return name + portfolio + (f"_{run.rule}" if len(run.strategies or {}) > 1 else "")
 
 
+# Everything worked out from the results on screen: ledgers read, derived tables, chart specifications and images.
+# Most are keyed by ``id(run)``, which another run can be given once this one is gone.
+RESULT_CACHES = ("ledger_cache", "derived", "result_cache", "paths_image_cache", "story_cache", "flows_cache",
+                 "markets_cache", "group_markets_cache")
+
+
+def clear_result_caches():
+    """Forget everything kept for the results on screen; call whenever ``st.session_state.result`` is replaced."""
+    for name in RESULT_CACHES:
+        st.session_state.pop(name, None)
+
+
 def load_into_session(plan, message):
     st.session_state.plan = plan
     st.session_state.version += 1
     st.session_state.result = None
+    clear_result_caches()
     st.session_state.flash = message
     st.session_state.page = "Plan"
     st.session_state.pop("_sticky", None)

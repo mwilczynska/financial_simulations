@@ -1,8 +1,14 @@
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from financial_simulations.data.registry import resolve_asset
+
+
+# The app builds its charts without Altair's schema validation, for speed; under test every chart is validated.
+os.environ.setdefault("FINANCIAL_SIMULATIONS_VALIDATE_CHARTS", "1")
 
 
 @pytest.fixture(scope="session")

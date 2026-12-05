@@ -1,11 +1,20 @@
 """The app's look: page styles, the chart configuration and the small HTML pieces every page shares (ADR 0047).
 
 Colours come from ``reporting.palette`` so the interactive charts and the PNG review plots match. Charts are drawn
-through ``draw``, which applies one configuration (type, grid, axes, legend) instead of Streamlit's chart theme.
+through ``draw`` or ``draw_once``, which apply one configuration (type, grid, axes, legend) instead of Streamlit's
+chart theme.
+
+Speed (ADR 0065): building an Altair chart and turning it into a specification is most of the time a results page
+takes to draw, so ``draw_once`` keeps each chart's finished specification until its inputs change, and nothing here
+copies or validates a chart on the way (the tests validate every chart they draw).
 """
 
+from contextlib import nullcontext
+from datetime import date
 from functools import lru_cache
 from html import escape
+import os
+import threading
 
 import altair as alt
 import pandas as pd
@@ -159,31 +168,149 @@ def configure(chart):
             .configure_text(font=FONT, color=INK_SECONDARY))
 
 
+# Altair's schema validation takes about a third of the time to build a chart. The app skips it; the test suite
+# sets this variable, so every chart a test draws is validated.
+VALIDATE = os.environ.get("FINANCIAL_SIMULATIONS_VALIDATE_CHARTS", "") not in ("", "0")
+ALTAIR_SETTINGS = threading.Lock()  # Altair's active theme and data transformer are shared by every thread
+CHARTS_KEPT = 120
+
+
 def draw(chart, views=None, **options):
-    """Show a chart. ``views`` maps a selection's name to the name prefixes of the views it belongs to, replacing
-    Altair's own lists (see ``charts.path_story``)."""
-    if views is None:
-        st.altair_chart(configure(chart), theme=None, width="stretch", **options)
-        return
-    draw_specification(specification(chart, views), **options)
+    """Show a chart, building its specification now. ``views`` maps a selection's name to the name prefixes of the
+    views it belongs to, replacing Altair's own lists (see ``charts.path_story``).
+
+    For a chart whose inputs can be named, ``draw_once`` is faster: it also skips building the chart.
+    """
+    draw_specification(drawable(chart, views), **options)
 
 
-@lru_cache(maxsize=1)
-def configuration():
-    """The chart configuration as a plain dictionary, worked out once."""
-    return configure(alt.Chart(pd.DataFrame({"x": [0]})).mark_point()).to_dict()["config"]
+def draw_once(key, build, **options):
+    """Show the chart ``build()`` returns, building it only the first time ``key`` is seen for these results.
+
+    ``key`` must name everything the chart depends on: the result (``id(run)``) and each choice that changes it.
+    ``build`` returns a chart, or a chart and its selections' views. A later draw with the same key sends the kept
+    specification; the browser leaves an identical chart as it is, zoom and legend clicks included.
+    """
+    draw_specification(once(key, lambda: drawable(*_with_views(build()))), **options)
 
 
-def specification(chart, views, validate=False):
+def _with_views(made):
+    return made if isinstance(made, tuple) else (made, None)
+
+
+def once(key, make):
+    """``make()``, worked out the first time ``key`` is seen for these results and kept (the most recent
+    ``CHARTS_KEPT`` keys). ``state.clear_result_caches`` empties it when the results change."""
+    cache = st.session_state.setdefault("result_cache", {})
+    if key in cache:
+        cache[key] = cache.pop(key)  # the most recently used is last
+    else:
+        while len(cache) >= CHARTS_KEPT:
+            cache.pop(next(iter(cache)))
+        cache[key] = make()
+    return cache[key]
+
+
+@lru_cache(maxsize=2)
+def configuration(plain=False):
+    """The chart configuration as a plain dictionary, worked out once. ``plain`` leaves out Altair's default theme
+    (its 300 by 300 view), as ``st.altair_chart`` does."""
+    with ALTAIR_SETTINGS, (alt.theme.enable("none") if plain and alt.theme.active == "default" else nullcontext()):
+        return configure(alt.Chart(pd.DataFrame({"x": [0]})).mark_point()).to_dict()["config"]
+
+
+def specification(chart, views, validate=None):
     """A chart as a Vega-Lite dictionary with the app's configuration and each selection's views (``with_views``).
 
     Speed: the configuration is added to the dictionary, because each Altair ``configure_*`` call copies the whole
-    chart, and Altair's schema validation is skipped unless ``validate`` is set (a test validates the stacked chart).
+    chart, and Altair's schema validation is skipped unless ``validate`` or ``VALIDATE`` is set.
     """
     with alt.data_transformers.disable_max_rows():  # as st.altair_chart does: a 40-year weekly line is over the limit
-        spec = chart.to_dict(validate=validate)
+        spec = chart.to_dict(validate=VALIDATE if validate is None else validate)
     spec["config"] = configuration()
     return with_views(spec, views)
+
+
+def described(chart, views=None):
+    """A chart as a Vega-Lite dictionary with the app's configuration, its tables still rows under ``datasets``.
+
+    Without ``views`` the chart gets the settings ``st.altair_chart`` would give it (no default 300 by 300 view).
+    """
+    if views is not None:
+        return specification(chart, views)
+    with (ALTAIR_SETTINGS, (alt.theme.enable("none") if alt.theme.active == "default" else nullcontext()),
+          alt.data_transformers.disable_max_rows()):  # the theme is switched only while the lock is held
+        spec = chart.to_dict(validate=VALIDATE)
+    spec["config"] = configuration(plain=True)
+    return spec
+
+
+def drawable(chart, views=None):
+    """A chart as the specification ``draw_specification`` sends, with its tables ready to send.
+
+    Streamlit takes a specification's named tables (``datasets``) out and sends them as Arrow, converting each one
+    on every draw. Here each is converted once (``packed``), so a kept specification costs nothing to send again.
+    A table with a list in a cell cannot go that way: the browser does not get its lists back as lists. It is
+    written into the views that use it instead, where it stays JSON (``inlined``).
+    """
+    return packed(inlined(described(chart, views)))
+
+
+def inlined(spec):
+    """``spec`` with each named table that holds a list or dictionary in a cell written into the views and lookups
+    that use it (see ``drawable``).
+
+    A table the top level uses stays named: Streamlit would take top-level rows out again. The given dictionary is
+    left as it was.
+    """
+    tables = spec.get("datasets") or {}
+    top = spec.get("data", {}).get("name") if isinstance(spec.get("data"), dict) else None
+    moved = {name for name, rows in tables.items() if name != top and not isinstance(rows, bytes)
+             and any(isinstance(value, (list, dict)) for row in rows for value in row.values())}
+    if not moved:
+        return spec
+
+    rows = {name: _json_rows(tables[name]) for name in moved}
+
+    def walk(node):
+        if isinstance(node, list):
+            return [walk(part) for part in node]
+        if not isinstance(node, dict):
+            return node
+        made = {}
+        for name, part in node.items():
+            if name == "data" and isinstance(part, dict) and part.get("name") in moved:
+                made[name] = {**{k: v for k, v in part.items() if k != "name"}, "values": rows[part["name"]]}
+            elif name not in ("datasets", "config", "data"):
+                made[name] = walk(part)
+            else:
+                made[name] = part
+        return made
+
+    kept = {name: table for name, table in tables.items() if name not in moved}
+    made = {name: part if name in ("data", "datasets", "config") else walk(part) for name, part in spec.items()}
+    if kept:
+        made["datasets"] = kept
+    else:
+        made.pop("datasets", None)
+    return made
+
+
+def _json_rows(rows):
+    """Rows that JSON can hold: a column of plain dates (Altair leaves them as they are) becomes ISO text."""
+    dated = {name for row in rows for name, value in row.items() if isinstance(value, date)}
+    if not dated:
+        return rows
+    return [{name: value.isoformat() if isinstance(value, date) else value for name, value in row.items()} for row in rows]
+
+
+def packed(spec):
+    """``spec`` with each named table of rows as Arrow bytes (see ``drawable``); the given dictionary is left as it was."""
+    from streamlit.dataframe_util import convert_anything_to_arrow_bytes
+
+    tables = {name: rows if isinstance(rows, bytes) else convert_anything_to_arrow_bytes(rows)
+              for name, rows in spec.get("datasets", {}).items()}
+    return {**spec, "datasets": tables} if tables else spec
 
 
 def draw_specification(spec, **options):
@@ -210,4 +337,6 @@ def with_views(spec, views):
 
 
 __all__ = ["ACCENT", "NEUTRAL", "TALL", "MEDIUM", "SHORT", "apply_styles", "card", "chart_title", "configure", "draw",
-           "draw_specification", "specification", "empty_state", "explain", "legend", "page_title", "tier_headline"]
+           "described", "draw_once", "draw_specification", "drawable", "inlined", "once", "packed", "specification",
+           "empty_state",
+           "explain", "legend", "page_title", "tier_headline"]
