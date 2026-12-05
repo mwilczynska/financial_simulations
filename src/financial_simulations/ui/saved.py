@@ -25,8 +25,9 @@ def when(stamp):
 
 def describe(row):
     strategies = ", ".join(STRATEGY_NAMES.get(r, r) for r in row["strategies"])
+    portfolios = f" · {len(row['portfolios'])} portfolios" if row.get("portfolios") else ""
     return (f"{row['name']} · {when(row['saved_at'])}" + (f" · {row['label']}" if row["label"] else "")
-            + f" · {row['retirement_paths']:,} retirement paths · {strategies} · {size(row['bytes'])}"
+            + f" · {row['retirement_paths']:,} retirement paths · {strategies}{portfolios} · {size(row['bytes'])}"
             + (" · every path's ledger" if row["full_ledgers"] else ""))
 
 
@@ -101,7 +102,8 @@ def save_options(run, current):
     if not results:
         st.session_state[LEDGERS_BOX] = False
     full = st.checkbox("Also save every path's full daily ledger", key=LEDGERS_BOX, disabled=not results,
-                       help="Every calculated path's day-by-day balances, flows and event log, for each strategy. It "
+                       help="Every calculated path's day-by-day balances, flows and event log, for each strategy and "
+                            "compared portfolio. It "
                             "re-runs every path's ledger on the same draws and writes them, which can take longer than "
                             f"the run itself, and adds about {size(ledgers)}. Without it, opening a path re-runs its "
                             "ledger in about a second.")

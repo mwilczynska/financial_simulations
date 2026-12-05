@@ -22,7 +22,8 @@ from financial_simulations.rules.au.age_pension import FORTNIGHTS, maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
 from financial_simulations.rules.au.superannuation import age_on, preservation_age
-from financial_simulations.ui.theme import card, page_title
+from financial_simulations.ui.results import compared_portfolios, header
+from financial_simulations.ui.theme import card
 
 
 def fill(text: str, values: dict) -> str:
@@ -121,6 +122,7 @@ def facts(run) -> dict:
     """Every figure the page's text quotes, read from the run."""
     plan, portfolios, market = run.plan, run.portfolios, run.market
     strategies = run.strategies or {run.rule: run}
+    variants = compared_portfolios(run)
     start, end = run.result.daily.index[0].date(), run.result.daily.index[-1].date()
     years = (end - start).days / 365.25
     cpi, wage = plan["assumptions"]["cpi_annual"], plan["assumptions"]["wage_growth_annual"]
@@ -176,9 +178,14 @@ def facts(run) -> dict:
         "age_end": age_on(born, end), "preservation": preservation_age(born, first),
         "tickers": len(plan["assets"]), "rows": f"{rows:,}", "first": market.manifest["common_first"],
         "last": market.manifest["common_last"], "history_years": f"{history_years:.0f}",
-        "paths": f"{paths:,}", "ledgers": f"{ledgers:,}", "strategy_count": len(strategies),
+        "paths": f"{paths:,}", "ledgers": f"{ledgers:,}",
+        # With compared portfolios (ADR 0064) every strategy's ledgers run once for each of them.
+        "strategy_count": (f"{len(strategies)} strategies × {len(variants)} portfolios" if len(variants) > 1
+                           else str(len(strategies))),
+        "portfolio_names": ((" Portfolios compared: " + ", ".join(variants) + "; this page describes "
+                             f"{run.portfolio}.") if len(variants) > 1 else ""),
         "strategy_names": ", ".join(STRATEGY_NAMES[rule] for rule in strategies),
-        "ledger_runs": f"{ledgers * len(strategies):,}",
+        "ledger_runs": f"{ledgers * len(strategies) * len(variants):,}",
         "steps": f"{steps:,}", "length": length, "jump": percent(1 / length), "seed": plan["market"]["seed"],
         "blocks": f"{steps / length:,.0f}", "history_blocks": f"{rows / length:,.0f}",
         "keep_month": percent(keep ** 21, 0), "keep_year": percent(keep ** 252, 0),
@@ -261,7 +268,7 @@ A run repeats this for many return sequences and reports how the results are dis
 | 1. History | The tickers' daily total returns on the dates they share, as a matrix $R$ with one row per day | [[rows]] days × [[tickers]] tickers, [[first]] to [[last]] |
 | 2. Resampling | A stationary block bootstrap of the rows of $R$ gives each path its returns | [[paths]] paths × [[steps]] trading days |
 | 3. Portfolios | Each account's mix is compounded along every path, with no money in or out and no tax (the Markets page) | [[paths]] paths |
-| 4. Ledger | The first paths go through the daily tax ledger, once for each spending strategy | [[ledgers]] paths × [[strategy_count]] ([[strategy_names]]) = [[ledger_runs]] ledgers |
+| 4. Ledger | The first paths go through the daily tax ledger, once for each spending strategy and compared portfolio | [[ledgers]] paths × [[strategy_count]] ([[strategy_names]]) = [[ledger_runs]] ledgers.[[portfolio_names]] |
 | 5. Summaries | Amounts are converted to today's dollars, each path is classified, and percentiles are taken across paths | Outcomes, Paths and Compare pages |
 
 #### What is random and what is fixed
@@ -360,8 +367,11 @@ regimes, it understates it.
 
 **Random numbers.** Path $k$ has its own stream, `PCG64(SeedSequence([seed, 3, L, T, k]))`, with seed [[seed]]. It
 depends on nothing else, so path $k$ is the same sequence whatever the number of paths, the portfolio weights or the
-spending strategy. Both accounts and every compared strategy see identical markets on path $k$, and the difference
-between two strategies on a path is the strategy's effect alone. Changing $L$ or the horizon changes every path.
+spending strategy. Both accounts, every compared strategy and every compared portfolio see identical markets on path
+$k$, and the difference between two strategies or two portfolios on a path is the effect of that choice alone. A
+compared portfolio is the plan with that portfolio's mixes in place of its own: today's balances and cost base are
+taken as already held in it, so the tax and cost of switching are left out. Changing $L$ or the horizon changes every
+path.
 
 #### Future trading days
 
@@ -930,10 +940,10 @@ def _markdown(text, values):
 
 
 def page(run):
+    run = header(run, "Method", "What the model is, the equations behind the results and the assumptions they rest on. "
+                                "Figures in the text are this run's own.", strategies=False)
     plan = run.plan
     strategies = run.strategies or {run.rule: run}
-    page_title("Method", "What the model is, the equations behind the results and the assumptions they rest on. Figures "
-                         "in the text are this run's own.")
     values = facts(run)
     tabs = st.tabs(["Overview", "Markets", "Daily ledger", "Spending strategies", "Tax and super", "Age Pension",
                     "Property and loans", "Reading results", "Assumptions"])
@@ -968,6 +978,12 @@ def page(run):
                 shared = ("portfolio_history.png", "portfolio_future.png", "portfolio_distributions.png") + \
                     (("comparison_wealth.png", "comparison_spending.png") if nested else ())
                 files = [(run.folder / name, "") for name in shared]
+                # The compared portfolios side by side are beside each strategy's files in the plan's own folder.
+                top = next(iter(compared_portfolios(run).values())).folder
+                for rule in (strategies if len(compared_portfolios(run)) > 1 else ()):
+                    own = top / "strategies" / rule if nested else top
+                    files += [(own / f"portfolio_comparison_{name}.png", f"{STRATEGY_NAMES[rule]}: " if nested else "")
+                              for name in ("wealth", "spending", "retirement_age")]
                 for rule in strategies:
                     own = run.folder / "strategies" / rule if nested else run.folder
                     files += [(own / name, f"{STRATEGY_NAMES[rule]}: " if nested else "")

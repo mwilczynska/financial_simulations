@@ -6,11 +6,12 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import MUTED, PORTFOLIO_COLOURS
 from financial_simulations.retirement.flows import milestones
-from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, OUTFLOWS, STRATEGY_COLOURS, STRATEGY_NAMES,
-                                                               available_flows, comparison_table, wealth_lines,
-                                                               yearly_medians)
+from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEASURES, OUTFLOWS, STRATEGY_COLOURS,
+                                                               STRATEGY_NAMES, available_flows, comparison_table,
+                                                               portfolio_colours, portfolio_measures,
+                                                               retirement_age_lines, wealth_lines, yearly_medians)
 from financial_simulations.ui import charts
-from financial_simulations.ui.results import derived
+from financial_simulations.ui.results import compared_portfolios, derived, header
 from financial_simulations.ui.state import compact, fit, percent_column, percentile_table, share, sticky, sticky_choice
 from financial_simulations.ui.theme import MEDIUM, card, chart_title, draw, explain, legend, page_title
 
@@ -20,99 +21,187 @@ def strategy_scale(rules):
     return alt.Scale(domain=[STRATEGY_NAMES[r] for r in rules], range=[STRATEGY_COLOURS[r] for r in rules])
 
 
-@st.fragment
-def compare_page(run):
-    strategies = run.strategies
-    rules = list(strategies)
-    paths = len(run.retirement_paths)
-    page_title("Compare strategies",
-               f"All {len(rules)} spending strategies ran through the daily tax ledger on the same {paths:,} market paths, "
-               "with every other input unchanged and the same starting spending, so the differences come from the "
-               "strategy alone. Today's dollars.")
+def measure_cell(value, kind):
+    """One figure of a comparison table: a share of paths, an age in years or an amount of money."""
+    if kind == "age":
+        return "–" if value is None or pd.isna(value) else f"{value:.1f}"
+    return share(value) if kind == "share" else compact(value)
+
+
+# What differs between the two comparisons: the column the results are keyed by and the words around the charts.
+STRATEGY_WORDS = {
+    "column": "Strategy", "each": "strategy", "legend": "strategies", "bars": "strategy_bars",
+    "table": ("Read risk, spending and wealth together: a strategy that spends less always ends with more. The first "
+              "three rows count each path once by the worst it reached (the Outcomes page's tiles). *Average "
+              "retired-year spending* is each path's spending paid, averaged over its full retired years; *spending "
+              "over full retired years* is the total. A *10th percentile* is the level 90% of paths beat, so it "
+              "describes bad markets. The *lowest retired year* is each path's smallest year of spending paid "
+              "(shortfalls lower it). Every figure is a separate median or percentile across paths, so a column need "
+              "not describe one path."),
+    "wealth": "The strategies match until retirement and separate after it. Lines are worked out month by month: no "
+              "single path follows them.",
+    "retired": "Before retirement every strategy is the same, so those years add bars but no difference.",
+    "years": "Outflows are shown as positive amounts paid. Medians are taken year by year, so a strategy's bars need "
+             "not come from one path. Fixed spending is the same every year on each path; its median dips only where "
+             "paths ran short and paid less."}
+PORTFOLIO_WORDS = {
+    "column": "Portfolio", "each": "portfolio", "legend": "portfolios", "bars": "portfolio_bars",
+    "table": ("Read risk, spending and wealth together: a portfolio with a higher median often has deeper falls and a "
+              "lower 10th percentile. The *paths* rows count each path once by the worst it reached (the Outcomes "
+              "page's tiles). A *10th percentile* is the level 90% of paths beat, so it describes bad markets; for the "
+              "*largest fall in wealth* it is a fall that one path in ten exceeded. With a wealth target the "
+              "*retirement age* rows say when each portfolio's paths retired: a portfolio that reaches the target "
+              "sooner retires earlier and then has more years of spending to fund. Every figure is a separate median "
+              "or percentile across paths, so a column need not describe one path. Each portfolio starts with "
+              "today's balances already held in its mix; the tax and cost of switching are not modelled."),
+    "wealth": "Every portfolio starts from the same balances and sees the same market days on each path. Lines are "
+              "worked out month by month: no single path follows them.",
+    "retired": "Leaves out the years before retirement and the part years at each end.",
+    "years": "Outflows are shown as positive amounts paid. Medians are taken year by year, so a portfolio's bars need "
+             "not come from one path."}
+
+
+def comparison(runs, names, colours, marks, measures, words):
+    """The table, wealth lines and yearly bars for compared strategies or portfolios.
+
+    ``runs`` maps each key (a rule or a portfolio's name) to its result; ``names`` and ``colours`` are by key.
+    """
+    keys, column = list(runs), words["column"]
+    labels = [names[k] for k in keys]
     with card("comparetable"):
-        table = comparison_table(strategies)
+        table = comparison_table(runs, measures)
         shown = pd.DataFrame({"Measure": table["Measure"],
-                              **{STRATEGY_NAMES[r]: [share(v) if kind == "share" else compact(v)
-                                                     for v, kind in zip(table[r], table["Kind"])] for r in rules}})
+                              **{names[k]: [measure_cell(v, kind) for v, kind in zip(table[k], table["Kind"])]
+                                 for k in keys}})
         st.dataframe(shown, width="stretch", hide_index=True, height=fit(shown),
                      column_config={"Measure": st.column_config.TextColumn("Measure", pinned=True, width="large")})
-        explain("Read risk, spending and wealth together: a strategy that spends less always ends with more. The first "
-                "three rows count each path once by the worst it reached (the Outcomes page's tiles). *Average "
-                "retired-year spending* is each path's spending paid, averaged over its full retired years; *spending "
-                "over full retired years* is the total. A *10th percentile* is the level 90% of paths beat, so it "
-                "describes bad markets. The *lowest retired year* is each path's smallest year of spending paid "
-                "(shortfalls lower it). Every figure is a separate median or percentile across paths, so a column need "
-                "not describe one path.")
-    marks = derived(run).marks
-    colour = alt.Color("Strategy:N", scale=strategy_scale(rules))
+        explain(words["table"])
+    colour = alt.Color(f"{column}:N", scale=alt.Scale(domain=labels, range=[colours[k] for k in keys]))
+    ages = retirement_age_lines(runs, column) if column == "Portfolio" else pd.DataFrame()
+    if not ages.empty:
+        with card("compareages"):
+            latest = next(iter(runs.values())).plan["person"]["retirement_age"]
+            chart_title("When you retire", "The share of paths retired by each age, one line per portfolio. Each path "
+                                           "retires the day after its wealth first reaches the target, and at "
+                                           f"{latest} at the latest.")
+            low = min(float(ages["Age"].min()), latest - 1.0) - 0.25
+            starts = pd.DataFrame({"Age": low, "Share retired": 0.0, column: keys})
+            ages = pd.concat([starts, ages], ignore_index=True)
+            ages[column] = ages[column].map(names)
+            drawn, _ = charts.toggle(alt.Chart(ages).mark_line(interpolate="step-after", strokeWidth=2).encode(
+                x=alt.X("Age:Q", scale=alt.Scale(domain=[low, latest + 0.25], nice=False), title="Age"),
+                y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
+                        title="Share of paths retired by this age"),
+                color=colour, tooltip=[f"{column}:N", alt.Tooltip("Age:Q", format=".1f"),
+                                       alt.Tooltip("Share retired:Q", format=".0%")]), column, labels, "portfolio_ages")
+            draw(drawn.properties(height=MEDIUM - 40))
     with card("comparewealth"):
         left, right = st.columns([3, 1.4], vertical_alignment="center")
         with left:
-            chart_title("Wealth over time", "Median total wealth across paths at each month end, one line per strategy.")
+            chart_title("Wealth over time", "Median total wealth across paths at each month end, one line per "
+                                            f"{words['each']}.")
         with right:
             low = st.toggle("Add the 10th percentile", key=sticky("compare_p10", False),
                             help="Dashed lines that 90% of paths stay above: bad markets.")
-        lines = wealth_lines(strategies)
-        lines["Strategy"] = lines["Strategy"].map(STRATEGY_NAMES)
-        long = lines.melt(["Date", "Strategy"], value_vars=["Median", "P10"] if low else ["Median"], var_name="Statistic",
+        lines = wealth_lines(runs, column)
+        lines[column] = lines[column].map(names)
+        long = lines.melt(["Date", column], value_vars=["Median", "P10"] if low else ["Median"], var_name="Statistic",
                           value_name="Wealth")
         long["Statistic"] = long["Statistic"].map({"Median": "Median", "P10": "10th percentile"})
         long = charts.add_age(long)
         base = alt.Chart(long).encode(x=alt.X("Date:T", title=None, axis=charts.year_axis(long)), color=colour)
-        names = [STRATEGY_NAMES[r] for r in rules]
         drawn, visible = charts.toggle(base.mark_line(strokeWidth=2).encode(
             y=alt.Y("Wealth:Q", title="Total wealth, today's dollars", axis=charts.money_axis()),
             strokeDash=alt.StrokeDash("Statistic:N", scale=alt.Scale(domain=["Median", "10th percentile"], range=[[1, 0], [6, 3]]),
-                                      legend=alt.Legend() if low else None)), "Strategy", names, "strategies")
+                                      legend=alt.Legend() if low else None)), column, labels, words["legend"])
         drawn = drawn.properties(name="compare_lines_0")
         hover = alt.selection_point(fields=["Date"], nearest=True, on="pointerover", empty=False, name="compare_hover")
         targets = base.transform_filter(visible).mark_point(size=80, opacity=0).encode(
-            y="Wealth:Q", tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *charts.age_tooltip(long), "Strategy:N", "Statistic:N",
-                                   alt.Tooltip("Wealth:Q", format="$,.0f")]).add_params(hover)
+            y="Wealth:Q", tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *charts.age_tooltip(long), f"{column}:N",
+                                   "Statistic:N", alt.Tooltip("Wealth:Q", format="$,.0f")]).add_params(hover)
         rule = alt.Chart(long).mark_rule(color=MUTED).encode(x="Date:T").transform_filter(hover)
         # One flat layer: nesting a chart that owns a selection inside another layer duplicates its signals. The
         # legend selection belongs to the lines only (see charts.path_story on Altair's lists of views).
         draw(charts.zoomable(alt.layer(drawn, targets, rule, *charts.milestone_layers(marks)).properties(height=MEDIUM + 40)),
              views={visible.name: ("compare_lines_",)})
-        st.caption("The strategies match until retirement and separate after it. Lines are worked out month by month: "
-                   "no single path follows them.")
+        st.caption(words["wealth"])
     with card("compareyears"):
-        flows = available_flows(strategies)
+        flows = available_flows(runs)
         left, mid, right = st.columns([2.2, 1.6, 1.4], vertical_alignment="bottom")
         with left:
-            chart_title("Year by year", "The median across paths of one flow in each year, by strategy.")
+            chart_title("Year by year", f"The median across paths of one flow in each year, by {words['each']}.")
         with mid:
             flow = st.selectbox("Flow", flows, key=sticky_choice("compare_flow", flows, DEFAULT_FLOW),
                                 format_func=lambda f: f"{f} (withdrawals)" if f == "Spending" else f)
         with right:
-            retired = st.toggle("Full retired years only", key=sticky("compare_retired", True),
-                                help="Before retirement every strategy is the same, so those years add bars but no "
-                                     "difference.")
-        bars = yearly_medians(strategies, flow, retired)
+            retired = st.toggle("Full retired years only", key=sticky("compare_retired", True), help=words["retired"])
+        bars = yearly_medians(runs, flow, retired, column)
         if bars.empty:
             st.info("No full retired financial year falls inside the horizon, so there is nothing to compare year by "
                     "year. Raise *Years to simulate* (Plan, Assumptions).")
             return
-        width = 0.84 / len(rules)
-        position = {r: i for i, r in enumerate(rules)}
-        bars["x0"] = bars["FY ending"] - 0.42 + bars["Strategy"].map(position) * width
+        width = 0.84 / len(keys)
+        position = {k: i for i, k in enumerate(keys)}
+        bars["x0"] = bars["FY ending"] - 0.42 + bars[column].map(position) * width
         bars["x1"] = bars["x0"] + width * 0.88  # a small gap between neighbouring bars
-        bars["Strategy"] = bars["Strategy"].map(STRATEGY_NAMES)
+        bars[column] = bars[column].map(names)
         bars = charts.with_period(bars)
         outflow = flow in OUTFLOWS
         chart, _ = charts.toggle(alt.Chart(bars).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
             x=alt.X("x0:Q", axis=charts.fy_axis(bars), scale=charts.fy_scale(bars)), x2="x1:Q",
             y=alt.Y("Value:Q", title=f"Median {flow.lower()}" + (" paid" if outflow else "") + " per year, today's dollars",
                     axis=charts.money_axis()), y2=alt.datum(0), color=colour,
-            tooltip=[*charts.year_tooltip(), "Strategy:N", alt.Tooltip("Value:Q", title="Median", format="$,.0f")]),
-            "Strategy", [STRATEGY_NAMES[r] for r in rules], "strategy_bars")
+            tooltip=[*charts.year_tooltip(), f"{column}:N", alt.Tooltip("Value:Q", title="Median", format="$,.0f")]),
+            column, labels, words["bars"])
         first, last = int(bars["FY ending"].min()) - 0.6, int(bars["FY ending"].max()) + 0.6
         # Markers outside the years shown (retirement falls before the first full retired year) would sit on the axis.
         inside = marks.loc[marks["Position"].between(first, last)] if not marks.empty else marks
         draw(charts.with_milestones(alt.layer(chart, charts.zero_rule()).properties(height=MEDIUM), inside, "Position:Q"))
-        st.caption("Outflows are shown as positive amounts paid. Medians are taken year by year, so a strategy's bars "
-                   "need not come from one path. Fixed spending is the same every year on each path; its median dips "
-                   "only where paths ran short and paid less.")
+        st.caption(words["years"])
+
+
+@st.fragment
+def compare_page(run):
+    """Compared portfolios for one strategy, or compared strategies for one portfolio (ADRs 0045 and 0064)."""
+    variants = compared_portfolios(run)
+    rules = list(run.strategies or {run.rule: run})
+    paths = len(run.retirement_paths)
+    modes = (["Portfolios"] if len(variants) > 1 else []) + (["Strategies"] if len(rules) > 1 else [])
+    left, right = st.columns([1.6, 1], vertical_alignment="center")
+    with right:
+        mode = modes[0] if len(modes) == 1 else st.segmented_control(
+            "Compare", modes, required=True, width="stretch", key=sticky_choice("compare_mode", modes, modes[0]))
+        if mode == "Portfolios" and len(rules) > 1:
+            rule = st.segmented_control("Spending strategy", rules, format_func=STRATEGY_NAMES.get, required=True,
+                                        key=sticky_choice("strategy_pick", rules, rules[0]), width="stretch")
+        elif mode == "Strategies" and len(variants) > 1:
+            names = list(variants)
+            name = st.segmented_control("Portfolio", names, required=True, width="stretch",
+                                        key=sticky_choice("portfolio_pick", names, names[0]))
+    if mode == "Portfolios":
+        rule = rule if len(rules) > 1 else rules[0]
+        runs = {name: (each.strategies or {each.rule: each})[rule] for name, each in variants.items()}
+        first = next(iter(runs.values()))
+        with left:
+            page_title("Compare portfolios",
+                       f"All {len(runs)} portfolios ran through the daily tax ledger on the same {paths:,} market paths, "
+                       "with every other input unchanged, so the differences come from the portfolio alone"
+                       + (f" ({STRATEGY_NAMES[rule]} spending)" if len(rules) > 1 else "") + ". Today's dollars.")
+        d = derived(first)
+        # With a wealth target each portfolio retires at its own dates, so the marker is the latest age.
+        marks = (milestones(first.plan, d.start, d.end) if first.plan["person"].get("retire_at_wealth") else d.marks)
+        comparison(runs, {name: name for name in runs}, portfolio_colours(runs), marks, portfolio_measures(first.plan),
+                   PORTFOLIO_WORDS)
+    else:
+        chosen = variants[name] if len(variants) > 1 else run
+        strategies = chosen.strategies
+        with left:
+            page_title("Compare strategies",
+                       f"All {len(rules)} spending strategies ran through the daily tax ledger on the same {paths:,} market "
+                       "paths, with every other input unchanged and the same starting spending, so the differences come "
+                       "from the strategy alone" + (f" ({chosen.portfolio} portfolio)" if len(variants) > 1 else "")
+                       + ". Today's dollars.")
+        comparison(strategies, STRATEGY_NAMES, STRATEGY_COLOURS, derived(chosen).marks, MEASURES, STRATEGY_WORDS)
 
 
 @st.fragment
@@ -133,9 +222,10 @@ def future_fan(run, names, marks):
 
 
 def markets_page(run):
+    run = header(run, "Markets", "The portfolios you entered, how they behaved in history and how the simulated futures "
+                                 "are built. Investment returns only: your contributions, spending and tax are on the "
+                                 "other pages.", strategies=False)
     plan, portfolios, market = run.plan, run.portfolios, run.market
-    page_title("Markets", "The portfolios you entered, how they behaved in history and how the simulated futures are "
-                          "built. Investment returns only: your contributions, spending and tax are on the other pages.")
     tickers = list(plan["assets"])
     colours = charts.ticker_colours(tickers)
     cols = st.columns(2, gap="medium")

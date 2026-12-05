@@ -128,25 +128,30 @@ def retirement_start(plan: dict) -> date:
     return max(start, birthday(plan["person"]["date_of_birth"], plan["person"]["retirement_age"]))
 
 
-def analyse_portfolios(plan: dict, market, target_dates, progress=None) -> PortfolioAnalysis:
+def analyse_portfolios(plan: dict, market, target_dates, progress=None, indices=None) -> PortfolioAnalysis:
     """Use identical joint donor rows for each entered portfolio.
 
     The stationary bootstrap's length counts source return observations.
     ``target_dates`` should keep the history's observation density (``target_observations``); they are a
     future ledger template, not a holiday forecast.
-    ``progress(fraction, message)`` reports the sampling and simulation stages.
+    ``progress(fraction, message)`` reports the sampling and simulation stages. ``indices`` are draws already
+    sampled for these dates (another compared portfolio's ``PortfolioAnalysis.indices``): the seed gives the same
+    rows, so passing them only saves the sampling.
     """
     tell = progress or (lambda fraction, message: None)
     target_dates = tuple(target_dates)
     count = plan["market"]["paths"]
     steps = len(target_dates) - 1
     sampler = Sampler("stationary", plan["market"]["block_length"])
-    rows = []
-    for i in range(count):
-        if i % max(1, count // 20) == 0:
-            tell(0.25 * i / count, f"Sampling market paths: {i:,} of {count:,}")
-        rows.append(sample_indices(len(market.path.returns), steps, sampler, seed=plan["market"]["seed"], path_id=i).indices)
-    indices = np.stack(rows).astype(np.int32)
+    if indices is None:
+        rows = []
+        for i in range(count):
+            if i % max(1, count // 20) == 0:
+                tell(0.25 * i / count, f"Sampling market paths: {i:,} of {count:,}")
+            rows.append(sample_indices(len(market.path.returns), steps, sampler, seed=plan["market"]["seed"], path_id=i).indices)
+        indices = np.stack(rows).astype(np.int32)
+    elif indices.shape != (count, steps):
+        raise ValueError("The supplied draws do not match the plan's paths and dates.")
     accounts = {title: (np.array([plan[section]["weights"].get(t, 0.0) for t in market.path.assets]),
                         plan[section]["rebalance"] == "annual") for title, section in PORTFOLIOS}
     balances = {"Outside super": plan["outside"]["investment_balance"], "Inside super": plan["super"]["balance"]}

@@ -775,3 +775,149 @@ def test_app_shows_when_the_paths_retire_for_a_wealth_target(tmp_path, monkeypat
     app.session_state["page"] = "Paths"
     app.run()
     assert not app.exception
+
+
+def test_compared_portfolios_run_on_the_same_draws_and_write_their_own_folders(tmp_path, processed_fixture):
+    """ADR 0064: each compared portfolio is the plan with its weights, run on the plan's own market draws."""
+    from financial_simulations.retirement.plan import portfolio_names, portfolio_plan
+    from financial_simulations.retirement.strategy_results import portfolio_colours
+
+    plan = default_plan()
+    assert plan["portfolios"] == [] and portfolio_names(plan) == ["Current"]
+    plan["plan"]["portfolio_name"] = "Leveraged"
+    plan["person"].update(retirement_age=62, retire_at_wealth=1_250_000.0)
+    plan["portfolios"] = [{"name": "Global shares", "outside": {"GLSTOCK": 1.0}},
+                          {"name": "Gold in super", "super": {"GLSTOCK": 0.5, "GOLDPM2x": 0.5}}]
+    plan["spending"].update(compare=["fixed", "percent"], retirement="percent")
+    plan["market"].update(paths=16, retirement_paths=2)
+    plan = normalize_plan(plan)
+    assert plan["portfolios"][0] == {"name": "Global shares", "outside": {"GLSTOCK": 1.0}, "super": {}}
+    assert load_plan_text(plan_to_toml(plan), "plan.toml") == plan and "[[portfolios]]" in plan_to_toml(plan)
+    held = portfolio_plan(plan, "Gold in super")  # the plan's outside mix, its own super mix
+    assert held["outside"]["weights"] == plan["outside"]["weights"] and held["super"]["weights"]["GOLDPM2x"] == 0.5
+    assert normalize_plan(portfolio_plan(plan, "Leveraged")) == plan  # the mark is not part of the plan
+    with pytest.raises(ValueError, match="already holds"):
+        portfolio_plan(held, "Leveraged")
+    for entries, problem in (([{"name": "leveraged", "outside": {"GLSTOCK": 1.0}}], "already the name"),
+                             ([{"name": "Same"}], "give the outside or the super weights"),
+                             ([{"name": "Half", "super": {"GLSTOCK": 0.5}}], "must sum to 1"),
+                             ([{"name": "Other", "outside": {"VAS.AX": 1.0}}], "not selected under assets"),
+                             ([{"name": f"P{i}", "outside": {"GLSTOCK": 1.0}} for i in range(6)], "at most 5")):
+        with pytest.raises(PlanError, match=problem):
+            normalize_plan({**plan, "portfolios": entries})
+
+    market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
+    messages = []
+    run = run_plan(plan, tmp_path, market=market, progress=lambda fraction, message: messages.append((fraction, message)))
+    assert [f for f, _ in messages] == sorted(f for f, _ in messages) and messages[-1][0] == 0.95
+    assert any(m.startswith("Global shares: Daily tax ledgers") for _, m in messages)
+    assert list(run.variants) == ["Leveraged", "Global shares", "Gold in super"] and run.variants["Leveraged"] is run
+    assert run.portfolio == "Leveraged" and list(portfolio_colours(run.variants).values())[0] == "#3b82f6"
+    for name, each in run.variants.items():
+        assert each.portfolio == name and each.variants is run.variants and list(each.strategies) == ["fixed", "percent"]
+        assert (each.portfolios.indices == run.portfolios.indices).all() and each.market is run.market
+    # A compared portfolio's results are those of the plan entered with that portfolio and run on its own.
+    alone = normalize_plan({**plan, "portfolios": [], "outside": {**plan["outside"], "weights": {"GLSTOCK": 1.0}}})
+    single = run_plan(alone, None, market=market)
+    for rule, each in run.variants["Global shares"].strategies.items():
+        pd.testing.assert_frame_equal(each.retirement_paths, single.strategies[rule].retirement_paths, check_exact=True)
+        pd.testing.assert_frame_equal(each.result.daily, single.strategies[rule].result.daily, check_exact=True)
+    assert not run.retirement_paths["Ending wealth"].equals(single.retirement_paths["Ending wealth"])
+    # With a wealth target each portfolio has its own retirement dates on the shared paths.
+    assert not run.retirement_paths["Retirement date"].equals(run.variants["Global shares"].retirement_paths["Retirement date"])
+
+    folder = run.folder
+    other = folder / "portfolios" / "global-shares"
+    assert run.variants["Global shares"].folder == other and run.variants["Gold in super"].folder.name == "gold-in-super"
+    for own in (folder, other):
+        assert (own / "portfolio_future.png").exists() and (own / "comparison_wealth.png").exists()
+        assert (own / "strategies" / "percent" / "retirement_range.png").exists()
+    assert (folder / "asset_summary.csv").exists() and not (other / "asset_summary.csv").exists()
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["portfolios"]["Global shares"]["folder"] == "portfolios/global-shares"
+    assert manifest["portfolios"]["Global shares"]["outside"] == {"GLSTOCK": 1.0}
+    assert manifest["portfolios"]["Leveraged"]["folder"] == "." and "fixed" in manifest["spending_strategies"]
+    for rule in ("fixed", "percent"):
+        own = folder / "strategies" / rule
+        for name in ("portfolio_comparison_wealth.png", "portfolio_comparison_spending.png",
+                     "portfolio_comparison_retirement_age.png"):
+            assert (own / name).exists()
+        table = pd.read_csv(own / "portfolio_comparison_summary.csv")
+        assert list(table.columns) == ["Measure", "Kind", "Leveraged", "Global shares", "Gold in super"]
+        ages = table.set_index("Measure").loc["Retirement age: median"]
+        assert ages["Kind"] == "age" and 53.7 < ages["Global shares"] <= 62
+        assert "Largest fall in wealth: median" in set(table["Measure"])
+
+    # A later run without the other portfolios or the target removes their files.
+    again = normalize_plan({**plan, "portfolios": [], "person": {**plan["person"], "retire_at_wealth": 0.0}})
+    rerun = run_plan(again, tmp_path, market=market)
+    assert rerun.variants is None and rerun.portfolio == "Leveraged" and rerun.folder == folder
+    assert not (folder / "portfolios").exists()
+    assert not list(folder.rglob("portfolio_comparison_*")) and (folder / "comparison_wealth.png").exists()
+    assert "portfolios" not in json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
+                    reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
+def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypatch, processed_fixture):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("FINANCIAL_DATASETS_PROCESSED", str(processed_fixture))
+    monkeypatch.setenv("FINANCIAL_SIMULATIONS_WORKERS", "1")
+    monkeypatch.chdir(tmp_path)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
+                            default_timeout=120)
+    app.run()
+    assert app.text_input(key="portfolio_name__0").disabled  # nothing to tell the plan's own portfolio from
+    app.number_input(key="portfolio_count__0").set_value(1).run()
+    assert app.session_state.plan["portfolios"] == [{"name": "Portfolio 2", "outside": {}, "super": {}}]
+    assert any("Untick one of the boxes" in w.value for w in app.warning)
+    app.run()  # the plan is checked at the top of a run, before that run's widgets change it
+    assert any("give the outside or the super weights" in e.value for e in app.error)
+    assert any("about 2 times as long as one portfolio" in c.value for c in app.caption)
+    app.text_input(key="alt0_name__0").set_value("Global shares")
+    app.checkbox(key="alt0_outside_same__0").uncheck().run()
+    # The editor starts from the plan's own outside mix.
+    assert app.number_input(key="alt0_outside_USLCAP3x__0").value == 40.0
+    for asset, weight in (("USLCAP3x", 0.0), ("ITT3x", 0.0), ("GOLDPM2x", 0.0), ("COMM", 0.0), ("GLSTOCK", 100.0)):
+        app.number_input(key=f"alt0_outside_{asset}__0").set_value(weight)
+    app.checkbox(key="compare_vanguard__0").check()
+    app.number_input(key="paths__0").set_value(16)
+    app.number_input(key="retirement_paths__0").set_value(3).run()
+    assert not app.exception and not app.error
+    assert app.session_state.plan["portfolios"] == [{"name": "Global shares", "outside": {"GLSTOCK": 1.0}, "super": {}}]
+    app.run()  # the Investments tab is drawn before the Retirement tab's tick reaches the plan
+    assert any("for each of the 2 ticked strategies" in c.value for c in app.caption)
+    app.button(key="run_sidebar").click().run()
+    assert not app.exception and not app.error
+    result = app.session_state.result
+    assert list(result.variants) == ["Current", "Global shares"] and result.portfolio == "Current"
+    assert any(c.value.endswith("Portfolio: Current. Strategy: Fixed.") for c in app.caption)
+    app.session_state["portfolio_pick__0"] = "Global shares"
+    app.session_state["strategy_pick__0"] = "vanguard"
+    app.run()
+    assert not app.exception and any(c.value.endswith("Portfolio: Global shares. Strategy: Vanguard.") for c in app.caption)
+    # Each portfolio keeps its own choice of path, and each page follows the portfolio picked.
+    app.session_state["page"] = "Paths"
+    app.run()
+    assert not app.exception and "ledger_path_global-shares_vanguard__0" in {box.key for box in app.selectbox}
+    app.session_state["page"] = "Compare"
+    app.run()
+    assert not app.exception
+    table = app.dataframe[0].value
+    assert list(table.columns) == ["Measure", "Current", "Global shares"]
+    assert "Largest fall in wealth: median" in set(table["Measure"])
+    app.selectbox(key="compare_flow__0").set_value("Income tax").run()
+    assert not app.exception
+    # The same page compares the strategies for the portfolio picked.
+    app.session_state["compare_mode__0"] = "Strategies"
+    app.run()
+    assert not app.exception and list(app.dataframe[0].value.columns) == ["Measure", "Fixed", "Vanguard"]
+    for page in ("Markets", "Method"):
+        app.session_state["page"] = page
+        app.run()
+        assert not app.exception
+    folder = tmp_path / "output" / "plans" / "example-early-retirement"
+    assert (folder / "strategies" / "vanguard" / "portfolio_comparison_wealth.png").exists()
+    assert (folder / "portfolios" / "global-shares" / "strategies" / "fixed" / "retirement_range.png").exists()

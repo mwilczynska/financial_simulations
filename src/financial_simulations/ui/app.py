@@ -204,9 +204,9 @@ def main():
     except PlanError as exc:
         valid, problems = None, exc.problems
     run = st.session_state.result
-    if run is not None and not hasattr(run, "saved_from"):  # the newest PlanRun field; an old server's modules lack it
+    if run is not None and not hasattr(run, "variants"):  # the newest PlanRun field; an old server's modules lack it
         st.session_state.result = run = None
-    compared = run is not None and len(run.strategies or {}) > 1
+    compared = run is not None and (len(run.strategies or {}) > 1 or len(run.variants or {}) > 1)
     pages = [name for name in PAGES if name != "Compare" or compared]
     page = top_bar(plan, valid, pages)
     run_requested_plan()
@@ -218,6 +218,15 @@ def main():
         if problems:
             st.error("The plan has problems to fix before it can run:\n" + "\n".join(f"- `{p}`" for p in problems))
         inputs.page(plan)
+        # The page's widgets changed the plan after it was checked above. When that changes what is wrong with it,
+        # draw again, so the bar's status, the Run button and the list of problems are those of the plan on screen.
+        try:
+            normalize_plan(plan)
+            now = []
+        except PlanError as exc:
+            now = exc.problems
+        if now != problems:
+            st.rerun()
         return
     if run is None:
         no_results(page)

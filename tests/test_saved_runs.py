@@ -10,7 +10,7 @@ pytest.importorskip("pyarrow")
 
 from financial_simulations.data.plan_markets import load_plan_markets
 from financial_simulations.retirement.ledger_store import LedgerStore, ledger_parts, write_ledgers
-from financial_simulations.retirement.plan import default_plan
+from financial_simulations.retirement.plan import default_plan, normalize_plan
 from financial_simulations.retirement.run_plan import ledger_for_path, run_plan
 from financial_simulations.retirement.saved_runs import (SavedRunError, estimate_bytes, list_saved_runs, load_run,
                                                          saved_folder,
@@ -141,3 +141,36 @@ def test_a_folder_that_is_not_a_saved_run_is_never_replaced(tmp_path, compared_r
     with pytest.raises(SavedRunError):
         save_run(compared_run, tmp_path, workers=1)
     assert (folder / "mine.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_compared_portfolios_are_saved_and_opened_with_their_own_results(tmp_path, processed_fixture):
+    """ADR 0064: a saved run keeps every compared portfolio; the plan's own stays where a single portfolio's is."""
+    plan = compared_plan()
+    plan["portfolios"] = [{"name": "Global shares", "outside": {"GLSTOCK": 1.0}}]
+    plan["market"].update(retirement_paths=2)
+    run = run_plan(plan, None, market=load_plan_markets(plan["assets"], processed_fixture, currency="AUD"), workers=1)
+    other = run.variants["Global shares"].strategies["guyton_klinger"]
+    folder = save_run(other, tmp_path, full_ledgers=True, workers=1)  # any PlanRun of the run saves all of it
+    assert (folder / "strategies" / "fixed" / "retirement_paths.parquet").exists()
+    assert (folder / "portfolios" / "global-shares" / "portfolio_summary.parquet").exists()
+    back = load_run(folder)
+    assert list(back.variants) == ["Current", "Global shares"] and back.variants["Current"] is back
+    assert back.portfolio == "Current" and normalize_plan(back.plan) == normalize_plan(plan)
+    for name, original in run.variants.items():
+        loaded = back.variants[name]
+        assert loaded.variants is back.variants and loaded.portfolio == name
+        for attribute in ("historical", "paths", "outcomes", "summary"):
+            assert_frame_equal(getattr(loaded.portfolios, attribute), getattr(original.portfolios, attribute), obj=attribute)
+        assert loaded.portfolios.combined_shares == original.portfolios.combined_shares
+        for rule, each in original.strategies.items():
+            again = loaded.strategies[rule]
+            assert again.plan == each.plan and again.strategies is loaded.strategies
+            for frame in FRAMES:
+                assert_frame_equal(getattr(again, frame), getattr(each, frame), obj=frame)
+            same_ledger(again.result, each.result)
+            assert again.saved_ledgers.paths == [0, 1]
+            same_ledger(again.saved_ledgers.read(1), ledger_for_path(each.plan, run.market, each.portfolios, 1))
+    (row,) = list_saved_runs(tmp_path)
+    assert row["portfolios"] == ["Current", "Global shares"] and row["strategies"] == ["fixed", "guyton_klinger"]
+    single, _ = estimate_bytes(normalize_plan({**plan, "portfolios": []}))
+    assert estimate_bytes(normalize_plan(plan))[0] > single

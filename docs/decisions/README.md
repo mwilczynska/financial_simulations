@@ -69,6 +69,7 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0061](0061-downloaded-tickers-and-return-currency.md) | 2026-11-14 | Accepted; implemented and tested | Any ASX or US-listed ticker can be downloaded and stored locally, written `VAS.AX` or `SPY.US`; the plan measures returns in AUD or USD and converts with AUDUSD spot; older files load as USD; optional franking share per ticker |
 | [0062](0062-skip-quiet-days-and-branch-at-retirement.md) | 2026-12-05 | Accepted; implemented and tested | The daily ledger is kept and made faster with every result unchanged: days with nothing scheduled run only interest, returns and valuations; compared strategies share the days before retirement; parcels are ranked in arrays; a fingerprint script checks that no output changed |
 | [0063](0063-retire-at-a-wealth-target.md) | 2026-12-05 | Accepted; implemented and tested | Optional wealth target: retirement is the day after wealth in today's dollars first closes at or above it, found on each path, and the retirement age at the latest; results show when the paths retired |
+| [0064](0064-compare-portfolios-on-shared-paths.md) | 2026-12-05 | Accepted; implemented and tested | A plan can name up to five other portfolios; each runs on the same market paths with every other input unchanged, and the Compare page and PNG plots set them side by side |
 
 ## When to write a record
 

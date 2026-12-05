@@ -336,49 +336,58 @@ def date_of(fy_ending):
     return date(int(fy_ending), 6, 30)
 
 
-def write_comparison_plots(output: Path, plan, strategies: dict):
-    """Write the compared strategies' wealth over time, yearly spending and summary table (ADR 0045)."""
-    from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, STRATEGY_COLOURS, STRATEGY_NAMES,
-                                                                   comparison_table, wealth_lines, yearly_medians)
+def write_comparison_plots(output: Path, plan, strategies: dict, *, names=None, colours=None,
+                           subject="Spending strategies", prefix="comparison", measures=None, column="Strategy",
+                           note="", one_retirement=True):
+    """Write the compared strategies' wealth over time, yearly spending and summary table (ADR 0045).
+
+    The keyword arguments draw compared portfolios the same way (``write_portfolio_comparison``): display ``names``
+    and ``colours`` by key, the files' ``prefix``, the table's ``measures`` and a ``note`` for the subtitles.
+    ``one_retirement`` says every compared result retires on the same date on each path, so one marker fits all.
+    """
+    from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEASURES, STRATEGY_COLOURS,
+                                                                   STRATEGY_NAMES, comparison_table, wealth_lines,
+                                                                   yearly_medians)
 
     output = Path(output)
-    table = comparison_table(strategies)
-    table.rename(columns={r: STRATEGY_NAMES[r] for r in strategies}).to_csv(output / "comparison_summary.csv", index=False,
-                                                                            lineterminator="\n")
+    names, colours = names or STRATEGY_NAMES, colours or STRATEGY_COLOURS
+    table = comparison_table(strategies, measures or MEASURES)
+    table.rename(columns={r: names[r] for r in strategies}).to_csv(output / f"{prefix}_summary.csv", index=False,
+                                                                   lineterminator="\n")
     paths = len(next(iter(strategies.values())).retirement_paths)
     with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
-        lines = wealth_lines(strategies)
-        fig, ax = _figure("Spending strategies: wealth over time",
+        lines = wealth_lines(strategies, column)
+        fig, ax = _figure(f"{subject}: wealth over time",
                           f"Median (solid) and 10th percentile (dashed) total wealth across the same {paths} paths; "
-                          "today's dollars")
+                          f"today's dollars{note}")
         for rule in strategies:
-            part = lines.loc[lines["Strategy"] == rule]
+            part = lines.loc[lines[column] == rule]
             dates = pd.to_datetime(part["Date"])
-            ax.plot(dates, part["Median"], color=STRATEGY_COLOURS[rule], linewidth=1.8, label=STRATEGY_NAMES[rule])
-            ax.plot(dates, part["P10"], color=STRATEGY_COLOURS[rule], linewidth=1.2, linestyle="--")
+            ax.plot(dates, part["Median"], color=colours[rule], linewidth=1.8, label=names[rule])
+            ax.plot(dates, part["P10"], color=colours[rule], linewidth=1.2, linestyle="--")
         ax.set_ylabel("Total wealth, today's dollars")
         ax.yaxis.set_major_formatter(FuncFormatter(_money))
         ax.set_ylim(bottom=0)
         dates = pd.to_datetime(lines["Date"])
         _years(ax, dates)
-        typical = median_retirement(plan, next(iter(strategies.values())).retirement_paths)
+        typical = median_retirement(plan, next(iter(strategies.values())).retirement_paths) if one_retirement else None
         for _, mark in milestones(plan, dates.min().date(), dates.max().date(), typical, typical=True).iterrows():
             ax.axvline(mark["Date"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Date"], ax.get_ylim()[1], " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         fig.subplots_adjust(bottom=0.2)
         ax.legend(frameon=False, ncol=len(strategies), fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.08))
-        fig.savefig(output / "comparison_wealth.png")
+        fig.savefig(output / f"{prefix}_wealth.png")
 
-        bars = yearly_medians(strategies, DEFAULT_FLOW, retired_only=True)
-        fig, ax = _figure("Spending strategies: spending each retired year",
+        bars = yearly_medians(strategies, DEFAULT_FLOW, retired_only=True, column=column)
+        fig, ax = _figure(f"{subject}: spending each retired year",
                           f"Median spending paid across the same {paths} paths in each full retired financial year; "
-                          "today's dollars")
+                          f"today's dollars{note}")
         if not bars.empty:
             width = 0.84 / len(strategies)
             for i, rule in enumerate(strategies):
-                part = bars.loc[bars["Strategy"] == rule]
+                part = bars.loc[bars[column] == rule]
                 ax.bar(part["FY ending"] - 0.42 + (i + 0.5) * width, part["Value"], width=width * 0.88,
-                       color=STRATEGY_COLOURS[rule], label=STRATEGY_NAMES[rule])
+                       color=colours[rule], label=names[rule])
             years = sorted(bars["FY ending"].unique())
             step = 5 if len(years) >= 25 else 2 if len(years) >= 12 else 1
             ax.set_xticks([y for y in years if y % step == 0 or step == 1])
@@ -386,4 +395,47 @@ def write_comparison_plots(output: Path, plan, strategies: dict):
         ax.yaxis.set_major_formatter(FuncFormatter(_money))
         fig.subplots_adjust(bottom=0.2)
         ax.legend(frameon=False, ncol=len(strategies), fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.08))
-        fig.savefig(output / "comparison_spending.png")
+        fig.savefig(output / f"{prefix}_spending.png")
+
+
+def write_portfolio_comparison(output: Path, plan, runs: dict):
+    """Write the compared portfolios side by side for one spending strategy (ADR 0064).
+
+    ``runs`` maps each portfolio's name to its result for that strategy. The table, wealth and spending plots are
+    the strategy comparison's, by portfolio; with a wealth target a fourth plot shows the share of paths retired by
+    each age. The same figures as the app's Compare page.
+    """
+    from financial_simulations.retirement.strategy_results import (STRATEGY_NAMES, portfolio_colours,
+                                                                   portfolio_measures, retirement_age_lines)
+
+    output = Path(output)
+    colours = portfolio_colours(runs)
+    rule = next(iter(runs.values())).plan["spending"]["rule"]
+    targeted = bool(plan["person"].get("retire_at_wealth"))
+    write_comparison_plots(output, plan, runs, names={name: name for name in runs}, colours=colours,
+                           subject="Portfolios", prefix="portfolio_comparison", measures=portfolio_measures(plan),
+                           column="Portfolio", note=f"; {STRATEGY_NAMES[rule]} spending", one_retirement=not targeted)
+    lines = retirement_age_lines(runs)
+    if lines.empty:
+        return
+    latest, person = plan["person"]["retirement_age"], plan["person"]
+    measure = "total wealth" if person.get("retire_at_wealth_measure", "total") == "total" else "spendable wealth"
+    with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
+        fig, ax = _figure("Portfolios: when you retire",
+                          f"Share of the same {len(lines) // len(runs)} paths retired by each age; retirement is the "
+                          f"day after {measure} first reaches \\${person['retire_at_wealth']:,.0f} in today's dollars,"
+                          f"\nand no later than age {latest}")
+        low = min(float(lines["Age"].min()), latest - 1.0) - 0.25
+        for name in runs:
+            part = lines.loc[lines["Portfolio"] == name]
+            ax.step([low, *part["Age"]], [0.0, *part["Share retired"]], where="post", color=colours[name],
+                    linewidth=1.8, label=name)
+        ax.set_xlim(low, latest + 0.25)
+        ax.set_ylim(0, 1.08)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
+        ax.set_xlabel("Age")
+        ax.set_ylabel("Share of paths retired by this age")
+        ax.xaxis.grid(True, alpha=0.22)
+        fig.subplots_adjust(bottom=0.2)
+        ax.legend(frameon=False, ncol=len(runs), fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.12))
+        fig.savefig(output / "portfolio_comparison_retirement_age.png")

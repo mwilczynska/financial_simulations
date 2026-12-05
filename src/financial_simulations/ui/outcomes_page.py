@@ -36,6 +36,7 @@ def page(run):
     unsupported = int((paths["Status"] == "unsupported").sum())
     st.caption(f"{plural(len(outcomes), 'market path')} through the daily tax ledger, {d.start:%d %B %Y} to "
                f"{d.end:%d %B %Y} (age {d.end_age}). All amounts are in today's dollars."
+               + (f" Portfolio: {run.portfolio}." if len(run.variants or {}) > 1 else "")
                + (f" Strategy: {STRATEGY_NAMES[run.rule]}." if len(run.strategies or {}) > 1 else ""))
     for note in run.notes:
         st.warning(note)

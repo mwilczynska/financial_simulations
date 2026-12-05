@@ -1,4 +1,5 @@
-"""What every results page shares: the run's derived frames, the strategy picker and the plan-in-brief text."""
+"""What every results page shares: the run's derived frames, the portfolio and strategy pickers and the
+plan-in-brief text."""
 
 from datetime import date
 from types import SimpleNamespace
@@ -51,20 +52,35 @@ def no_results(title):
                                   "across many market paths.")
 
 
-def header(run, title, subtitle):
-    """The page title and, when strategies are compared, the strategy picker. Returns the chosen strategy's run."""
-    strategies = run.strategies or {run.rule: run}
-    if len(strategies) == 1:
+def compared_portfolios(run) -> dict:
+    """Each compared portfolio's first-strategy run by name (ADR 0064); one entry for a plan with one portfolio."""
+    return getattr(run, "variants", None) or {run.portfolio: run}
+
+
+def header(run, title, subtitle, strategies=True):
+    """The page title and, when portfolios or strategies are compared, their pickers. Returns the chosen run.
+
+    The two choices are shared by every page. ``strategies=False`` is for a page about the portfolio alone.
+    """
+    variants = compared_portfolios(run)
+    rules = list(run.strategies or {run.rule: run}) if strategies else []
+    if len(variants) == 1 and len(rules) <= 1:
         page_title(title, subtitle)
         return run
     left, right = st.columns([1.6, 1], vertical_alignment="center")
     with left:
         page_title(title, subtitle)
     with right:
-        rules = list(strategies)
-        chosen = st.segmented_control("Spending strategy", rules, format_func=STRATEGY_NAMES.get, required=True,
-                                      key=sticky_choice("strategy_pick", rules, rules[0]), width="stretch")
-    return strategies[chosen or rules[0]]
+        if len(variants) > 1:
+            names = list(variants)
+            name = st.segmented_control("Portfolio", names, required=True, width="stretch",
+                                        key=sticky_choice("portfolio_pick", names, names[0]))
+            run = variants[name or names[0]]
+        if len(rules) > 1:
+            chosen = st.segmented_control("Spending strategy", rules, format_func=STRATEGY_NAMES.get, required=True,
+                                          key=sticky_choice("strategy_pick", rules, rules[0]), width="stretch")
+            run = run.strategies[chosen or rules[0]]
+    return run
 
 
 def strategy_text(plan):

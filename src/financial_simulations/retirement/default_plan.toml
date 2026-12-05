@@ -6,6 +6,8 @@ assets = ["USLCAP3x", "ITT3x", "GOLDPM2x", "COMM", "GLSTOCK"]
 name = "Example early retirement"
 start_date = "2026-07-01"
 years = 10
+# What the portfolio below (outside.weights and super.weights) is called beside any others it is compared with.
+portfolio_name = "Current"
 
 [person]
 date_of_birth = "1972-09-15"
@@ -121,3 +123,11 @@ block_length = 63
 # The currency returns are measured in. "AUD" converts US-dollar histories with the AUDUSD rate (unhedged); "USD"
 # converts Australian-dollar histories and applies US-dollar returns to this Australian-dollar plan as a proxy.
 currency = "AUD"
+
+# Other portfolios to compare with the plan's own on the same market paths (up to five). Each replaces the outside
+# weights, the super weights or both, from the tickers under assets; every other input stays as above. A run then
+# takes about as many times longer as there are portfolios. For example:
+# [[portfolios]]
+# name = "Global shares"
+# outside = {GLSTOCK = 1.0}
+# super = {GLSTOCK = 1.0}

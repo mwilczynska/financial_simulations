@@ -91,7 +91,8 @@ version 3 files, which have no `market.currency` and load as `USD` (ADR 0061).
 
 | Section | Relevant fields |
 | --- | --- |
-| `[plan]` | Name, start date from 2026-07-01, requested years |
+| `[plan]` | Name, start date from 2026-07-01, requested years, `portfolio_name` (what the plan's own mixes are called beside compared portfolios; default "Current") |
+| `[[portfolios]]` | Optional, up to five: other portfolios to compare, each with `name` and `outside` weights, `super` weights or both (ADR 0064) |
 | `[person]` and `[employment]` | Birth date, retirement age, cover, salary, `salary_sacrifice_per_year`, `salary_sacrifice_percent` (fraction of salary, added to the dollar amount), payday |
 | `assets` | Selected ticker codes: listed names, or downloaded ones with `.AX` or `.US` |
 | `franking` | Optional table of ticker to franked share of its distributions (0 to 1); default none |
@@ -140,6 +141,22 @@ in full and starts each of the others from a copy of the ledger's state at the r
 full ledgers uses the same function. `run_plan` returns the first
 compared strategy's `PlanRun`; its `strategies` field holds every strategy's `PlanRun`, by rule in the plan's
 order, each with its own representative path, bands, tables and notes, and all sharing one portfolio analysis.
+
+**Compared portfolios** ([ADR 0064](../decisions/0064-compare-portfolios-on-shared-paths.md)). A plan can list
+other portfolios beside its own mixes. `portfolio_names(plan)` gives every name, the plan's own first, and
+`portfolio_plan(plan, name)` the plan that portfolio runs as: a copy with the portfolio's `outside` and `super`
+weights in place of the plan's (an account the portfolio leaves out keeps the plan's mix) and `plan.portfolio` set
+to the name. Everything else is the plan's, including today's balances and the outside cost base, which are
+allocated across the new mix by weight as described below; the tax and cost of switching are not modelled.
+
+`run_plan` runs each portfolio in turn on the same draws: path *k*'s sampled history rows depend only on the seed,
+block length, horizon and *k*, and every portfolio uses the plan's one ticker list and so one joint history. For
+each portfolio it does what a plan with one portfolio does: the portfolio-only analysis, then every compared
+strategy's ledger on every retirement path. A compared portfolio's results therefore equal those of the plan
+entered with that portfolio and run alone (a test compares them exactly). The returned `PlanRun` is the plan's own
+portfolio's first strategy; `variants` holds each portfolio's first strategy by name (`None` for one portfolio),
+and each of those has its own `strategies`. With a wealth target each portfolio has its own retirement date on
+each path. Run time and memory grow in proportion to the number of portfolios.
 
 `outside.weights` and `super.weights` each sum to one. They represent the
 opening allocation and future purchases or contributions in that account.
@@ -378,6 +395,8 @@ is ticked, and off by default. A save writes
 - the portfolio results, and each strategy's path outcomes, yearly rows, account bands and month-end balances by
   path, as Parquet;
 - each strategy's median-path ledger in full;
+- for a run that compared portfolios, the same portfolio and strategy files for each other portfolio, in
+  `portfolios/<name>/` (ADR 0064); `run.json` lists them under `variants`;
 - only when *Also save every path's full daily ledger* is ticked, every calculated path's ledger.
 
 A ledger set is `daily.parquet` and `events.parquet` with a `path` column, one row group per path, and `years.json`
@@ -445,7 +464,7 @@ page is drawn, and a finished run opens Outcomes.
 | Plan | The inputs, in tabs You, Investments, Retirement and Assumptions |
 | Outcomes | The outcome tiers and headline figures, then tabs *Wealth*, *Risk over time*, *Spending*, *Age Pension*, *Money in and out* and *Tables* (old section 4) |
 | Paths | One path's daily ledger, in tabs *Markets, wealth and money*, *Transfers between accounts*, *Year by year* and *Event log*; or a group of paths, in tabs *Markets, wealth and money* and *Year by year* (old section 5) |
-| Compare | The compared strategies' statistics, wealth over time and yearly flows; shown when several strategies ran |
+| Compare | The compared strategies' or portfolios' statistics, wealth over time and yearly flows; shown when several strategies or portfolios ran |
 | Markets | The portfolios, their history and the simulated futures (old sections 1 to 3) |
 | Method | What is modelled, its equations and its assumptions, in nine tabs (see *Method page* below); saved files |
 
@@ -457,6 +476,44 @@ remain in tables) and two that changed: the four taxes are drawn as one *Tax* fl
 line. Colours for the app and the PNG plots come from `reporting/palette.py`:
 the reference hues for strategies and outcome tiers (ADR 0047) and a bold set for accounts, portfolios, tickers and
 money flows ([ADR 0059](../decisions/0059-bold-colours-for-accounts-portfolios-and-flows.md)).
+
+### Comparing portfolios
+
+Decision: [ADR 0064](../decisions/0064-compare-portfolios-on-shared-paths.md).
+
+**Purpose.** Show what changing the portfolio alone does to a plan's outcomes.
+
+**Inputs.** On the Plan page's Investments tab, *Compare portfolios* takes the number of other portfolios (0 to 5), a
+name for the plan's own, and for each other portfolio a name and an outside mix, a super mix or both. Each mix
+starts from the plan's own and must total 100%.
+
+**Pickers.** When several portfolios ran, every results page has a *Portfolio* picker beside the *Spending strategy*
+picker; both choices are shared by the pages, and each portfolio and strategy keeps its own choice of path, tab and
+chart options (`result_key`).
+
+**Compare page.** *Compare* is *Portfolios* (for the strategy picked) or *Strategies* (for the portfolio picked).
+Both draw the same three cards from `retirement/strategy_results.py`: the statistics table, median total wealth at
+each month end with optional 10th percentiles, and the yearly median of a chosen flow. The portfolio table has the
+strategy table's rows and adds:
+
+| Row | Definition |
+| --- | --- |
+| Retirement age: median, 10th and 90th percentile | With a wealth target: the quantiles of the calculated paths' retirement ages |
+| Paths that reached the wealth target early | With a wealth target: the share of paths that retired before the latest age |
+| Largest fall in wealth: median and 10th percentile | The quantiles across paths of each path's deepest fall of wealth before loans below its previous high ([ADR 0060](../decisions/0060-largest-fall-in-wealth-before-loans.md)); the 10th percentile is a fall one path in ten exceeded |
+
+With a wealth target a fourth card, *When you retire*, draws for each portfolio the share of paths retired by each
+age (the stepped line of the Outcomes page's card), and the life-event marker on the wealth chart is the latest
+retirement age, since each portfolio has its own median date. Portfolio colours follow the portfolio's position in
+the plan (`portfolio_colours`). The PNG and CSV files of the same names are written by `write_portfolio_comparison`
+from the same functions.
+
+**Limitations.** Each portfolio starts with today's balances already in its mix, so the tax on switching is left
+out and a portfolio that would need a sale looks better than switching to it would be. Compared portfolios share
+one ticker list and therefore one sampled history. With a wealth target, portfolios that retire at different ages
+fund different numbers of retired years, so totals over retirement are not like for like.
+
+**Validation.** The tests named in ADR 0064; the real-data run and inspected plots recorded there.
 
 ### Method page
 
@@ -914,6 +971,13 @@ sample settings, notes and each strategy's folder and representative path. Each 
 strategy's are in `strategies/<rule>/` and the comparison files (`comparison_summary.csv`,
 `comparison_wealth.png`, `comparison_spending.png`) sit in the plan folder. A run removes the other layout's
 files, so a folder never mixes the two.
+
+With compared portfolios (ADR 0064) the plan's own portfolio keeps this layout and each other portfolio has the
+same files, without `plan.toml`, `asset_summary.csv` and `manifest.json`, in `portfolios/<name>/`. The portfolios
+side by side are written once for each strategy, beside that strategy's own files in the plan folder:
+`portfolio_comparison_summary.csv`, `portfolio_comparison_wealth.png`, `portfolio_comparison_spending.png` and,
+with a wealth target, `portfolio_comparison_retirement_age.png`. `manifest.json` lists each portfolio's folder,
+weights and strategies under `portfolios`. A run removes the files of portfolios it no longer compares.
 None belongs in Git.
 
 ## Validation, limitations and references

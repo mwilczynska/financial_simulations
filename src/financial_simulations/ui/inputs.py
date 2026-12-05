@@ -10,7 +10,8 @@ from financial_simulations.data.plan_markets import CUSTOM_TICKERS, FUND_TICKERS
 from financial_simulations.data.ticker_store import download, market, stored_symbols
 from financial_simulations.retirement.paths import CPU_HEADROOM, automatic_workers
 from financial_simulations.retirement.ledger import Mortgage
-from financial_simulations.retirement.plan import RENT_KEPT, sacrifice_per_year
+from financial_simulations.retirement.plan import (MAX_PORTFOLIOS, PORTFOLIO_NAME, PORTFOLIO_NAME_LENGTH, RENT_KEPT,
+                                                   sacrifice_per_year)
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.tax import IncomeYear, assess
 from financial_simulations.ui.state import cached_market, calculation_cores, key
@@ -585,6 +586,50 @@ def inputs_investments(plan):
                      "are tax-free. Both count towards Division 296 above a 3 million dollar balance. There is no published "
                      "turnover figure for funds: 20% is an assumption (gains held about five years on average). 0% realises "
                      "nothing and gives the lowest tax; 100% realises every year's gain.")
+    compared_portfolios(plan, names)
+
+
+def compared_portfolios(plan, names):
+    """Other portfolios to run beside the two mixes above, on the same market paths (ADR 0064)."""
+    with card("portfolios"):
+        st.subheader("Compare portfolios")
+        st.caption("Optional. Each portfolio added here replaces the outside mix, the super mix or both, and runs on "
+                   "the same simulated market paths with every other input unchanged, so the differences come from the "
+                   "portfolio alone. Each starts with today's balances and cost base already held in its mix: the tax "
+                   "and cost of switching to it are not modelled.")
+        others = plan.setdefault("portfolios", [])
+        a, b = st.columns([1, 2], gap="medium")
+        count = int(a.number_input("Other portfolios to compare", 0, MAX_PORTFOLIOS - 1, len(others), 1,
+                                   key=key("portfolio_count")))
+        plan["plan"]["portfolio_name"] = b.text_input(
+            "Name for the portfolio above", plan["plan"].get("portfolio_name", PORTFOLIO_NAME), key=key("portfolio_name"),
+            max_chars=PORTFOLIO_NAME_LENGTH, disabled=count == 0,
+            help="What the outside and super mixes entered above are called in the results.")
+        while len(others) < count:
+            others.append({"name": f"Portfolio {len(others) + 2}", "outside": {}, "super": {}})
+        del others[count:]
+        if count:
+            strategies = len(plan["spending"]["compare"])
+            st.caption(f"Each of the {count + 1} portfolios runs on every daily ledger path"
+                       + (f", for each of the {strategies} ticked strategies" if strategies > 1 else "")
+                       + f", so a run takes about {count + 1} times as long as one portfolio.")
+        for i, entry in enumerate(others):
+            with st.container(border=True):
+                entry["name"] = st.text_input(f"Name of portfolio {i + 2}", entry["name"], key=key(f"alt{i}_name"),
+                                              max_chars=PORTFOLIO_NAME_LENGTH)
+                columns = st.columns(2, gap="medium")
+                for column, account, title in zip(columns, ("outside", "super"), ("Outside super", "Inside super")):
+                    with column:
+                        same = st.checkbox(f"{title}: the same mix as above", not entry.get(account),
+                                           key=key(f"alt{i}_{account}_same"))
+                        if same:
+                            entry[account] = {}
+                        else:
+                            st.markdown(f"**{title} mix**")
+                            entry[account] = weights_editor(entry.get(account) or plan[account]["weights"], names,
+                                                            f"alt{i}_{account}")
+                if not entry["outside"] and not entry["super"]:
+                    st.warning("Untick one of the boxes and enter a mix that differs from the portfolio above.")
 
 
 def strategy_notes(spending, compare):

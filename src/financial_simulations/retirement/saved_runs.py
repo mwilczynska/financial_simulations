@@ -13,6 +13,7 @@ A saved run is one folder per plan name, ``output/saved_runs/<plan-name>/``; sav
 | ``strategies/<rule>/*.parquet`` | Per strategy: path outcomes, yearly rows, account bands, month-end balances by path |
 | ``strategies/<rule>/representative/`` | The median path's full daily ledger (``ledger_store``) |
 | ``strategies/<rule>/ledgers/`` | Optional: every calculated path's full daily ledger |
+| ``portfolios/<name>/`` | Each other compared portfolio (ADR 0064): its ``portfolio_*.parquet`` and ``strategies/`` |
 
 Everything is stored as computed: opening a saved run re-derives nothing that the run itself summarised, so the
 results are those of the code and data that produced them, which ``run.json`` records.
@@ -33,7 +34,7 @@ from financial_simulations.data.plan_markets import PlanMarketData
 from financial_simulations.markets.path import MarketPath
 from financial_simulations.retirement.analysis import PortfolioAnalysis
 from financial_simulations.retirement.ledger_store import LedgerStore, ledger_parts, store_all_ledgers, write_ledgers
-from financial_simulations.retirement.plan import plan_to_toml, slug
+from financial_simulations.retirement.plan import plan_to_toml, portfolio_plan, slug
 from financial_simulations.retirement.run_plan import PlanRun
 from financial_simulations.runner import code_manifest
 
@@ -74,12 +75,33 @@ def saved_folder(plan_name: str, root: str | Path = DEFAULT_ROOT) -> Path:
     return Path(root) / slug(plan_name)
 
 
+def _save_portfolio(own: Path, strategies: dict, tell) -> dict:
+    """Write one portfolio's tables and each of its strategies' frames and median-path ledger; return their index."""
+    portfolios = next(iter(strategies.values())).portfolios
+    own.mkdir(parents=True, exist_ok=True)
+    for attribute, name in PORTFOLIO_FRAMES:
+        _parquet(getattr(portfolios, attribute), own / f"{name}.parquet")
+    index = {}
+    for n, (rule, each) in enumerate(strategies.items()):
+        tell(n / len(strategies), f"Saving the {rule.replace('_', ' ')} results")
+        folder = own / "strategies" / rule
+        folder.mkdir(parents=True)
+        for name in STRATEGY_FRAMES:
+            frame = each.account_bands if name == "account_bands" else getattr(each, name)
+            _parquet(frame, folder / f"{name}.parquet")
+        daily, events, record = ledger_parts(each.representative_path, each.result)
+        write_ledgers([(each.representative_path, daily, events, record)], folder / "representative")
+        index[rule] = {"folder": f"strategies/{rule}", "representative_path": each.representative_path,
+                       "notes": each.notes, "full_ledgers": 0}
+    return index
+
+
 def save_run(run: PlanRun, root: str | Path = DEFAULT_ROOT, *, full_ledgers: bool = False, progress=None,
              workers: int | None = None, label: str = "") -> Path:
-    """Save ``run`` (any strategy's ``PlanRun``; every compared strategy is saved) and return its folder.
+    """Save ``run`` (any ``PlanRun`` of the run; every compared strategy and portfolio is saved) and return its folder.
 
     With ``full_ledgers`` every calculated path's daily ledger is re-run on the run's own draws and stored too:
-    about 1 MB per path per strategy for a 50-year plan; it can take longer than the run.
+    about 1 MB per path per strategy per portfolio for a 50-year plan; it can take longer than the run.
     ``progress(fraction, message)`` reports the stages.
 
     The folder is ``<root>/<plan-name>/``, so saving a plan's results again replaces its earlier save (ADR 0053). The
@@ -89,8 +111,10 @@ def save_run(run: PlanRun, root: str | Path = DEFAULT_ROOT, *, full_ledgers: boo
     tell = progress or (lambda fraction, message: None)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    strategies = run.strategies or {run.rule: run}
-    first = next(iter(strategies.values()))
+    # Each compared portfolio's strategies by name, the plan's own first; one entry for a plan with one portfolio.
+    groups = {name: each.strategies or {each.rule: each} for name, each in (run.variants or {run.portfolio: run}).items()}
+    several = len(groups) > 1
+    first = next(iter(next(iter(groups.values())).values()))
     when = datetime.now().astimezone()
     folder = saved_folder(first.plan["plan"]["name"], root)
     partial, old = root / f".{folder.name}.partial", root / f".{folder.name}.old"
@@ -113,42 +137,44 @@ def save_run(run: PlanRun, root: str | Path = DEFAULT_ROOT, *, full_ledgers: boo
                             dates=np.array([d.toordinal() for d in portfolios.dates], dtype=np.int32),
                             opening=market.path.dates[0].toordinal(), first=indices[:, :1],
                             steps=np.diff(indices, axis=1))
-        for attribute, name in PORTFOLIO_FRAMES:
-            _parquet(getattr(portfolios, attribute), partial / f"{name}.parquet")
-        index = {}
-        for n, (rule, each) in enumerate(strategies.items()):
-            tell(0.1 + 0.1 * n / len(strategies), f"Saving the {rule.replace('_', ' ')} results")
-            own = partial / "strategies" / rule
-            own.mkdir(parents=True)
-            for name in STRATEGY_FRAMES:
-                frame = each.account_bands if name == "account_bands" else getattr(each, name)
-                _parquet(frame, own / f"{name}.parquet")
-            daily, events, record = ledger_parts(each.representative_path, each.result)
-            write_ledgers([(each.representative_path, daily, events, record)], own / "representative")
-            index[rule] = {"folder": f"strategies/{rule}", "representative_path": each.representative_path,
-                           "notes": each.notes, "full_ledgers": 0}
+        saved = {}
+        for position, (name, strategies) in enumerate(groups.items()):
+            place = "." if position == 0 else f"portfolios/{slug(name)}"
+            stage = lambda fraction, message, position=position, name=name: tell(
+                0.1 + 0.1 * (position + fraction) / len(groups), (f"{name}: " if several else "") + message)
+            saved[name] = {"folder": place, "strategies": _save_portfolio(partial / place, strategies, stage),
+                           "combined_shares": next(iter(strategies.values())).portfolios.combined_shares}
         if full_ledgers:
-            plans = [each.plan for each in strategies.values()]
-            total = len(plans) * first.plan["market"]["retirement_paths"]
-
-            def ledgers(done, count):
-                tell(0.2 + 0.75 * done / count, f"Re-running and saving every path's daily ledger: {done} of {count}")
-
+            total = sum(len(strategies) for strategies in groups.values()) * first.plan["market"]["retirement_paths"]
             tell(0.2, f"Re-running and saving every path's daily ledger: 0 of {total}")
-            stored = store_all_ledgers(plans, market, portfolios,
-                                       {rule: partial / "strategies" / rule / "ledgers" for rule in strategies},
-                                       partial / "scratch", ledgers, workers)
-            for rule, count in stored.items():
-                index[rule]["full_ledgers"] = count
+            before = 0
+            for name, strategies in groups.items():
+                plans = [each.plan for each in strategies.values()]
+                own = partial / saved[name]["folder"]
+
+                def ledgers(done, count, before=before):
+                    tell(0.2 + 0.75 * (before + done) / total,
+                         f"Re-running and saving every path's daily ledger: {before + done} of {total}")
+
+                stored = store_all_ledgers(plans, market, next(iter(strategies.values())).portfolios,
+                                           {rule: own / "strategies" / rule / "ledgers" for rule in strategies},
+                                           partial / "scratch", ledgers, workers)
+                for rule, count in stored.items():
+                    saved[name]["strategies"][rule]["full_ledgers"] = count
+                before += len(plans) * first.plan["market"]["retirement_paths"]
         tell(0.97, "Writing the manifest")
         (partial / "plan.toml").write_text(plan_to_toml(first.plan), encoding="utf-8", newline="\n")
+        own = next(iter(saved.values()))
         _json({"format": FORMAT, "saved_at": when.isoformat(timespec="seconds"), "label": label,
                "plan": first.plan, "rules": first.rules_manifest, "code": code_manifest(),
                "market": {"manifest": market.manifest, "income_yields": market.income_yields,
                           "currency": market.path.currency},
                "portfolios": {"combined_shares": portfolios.combined_shares,
                               "retirement_start": portfolios.retirement_start.isoformat()},
-               "full_ledgers": bool(full_ledgers), "strategies": index}, partial / "run.json")
+               "full_ledgers": bool(full_ledgers), "strategies": own["strategies"],
+               # Every compared portfolio, the plan's own included (its files are the ones above). Absent for a
+               # plan with one portfolio, as in saves made before portfolios could be compared.
+               **({"variants": saved} if several else {})}, partial / "run.json")
         if folder.exists():
             folder.rename(old)
         partial.rename(folder)
@@ -189,7 +215,10 @@ def _derived(own: Path, info: dict, plan: dict, base: dict) -> PlanRun:
 
 
 def load_run(folder: str | Path) -> PlanRun:
-    """Open a saved run: the first compared strategy's ``PlanRun``, with every strategy's in ``strategies``."""
+    """Open a saved run: the first compared strategy's ``PlanRun`` for the plan's own portfolio.
+
+    ``strategies`` holds every strategy's and, for a run that compared portfolios, ``variants`` every portfolio's.
+    """
     folder = Path(folder)
     manifest = _manifest(folder)
     plan = manifest["plan"]
@@ -203,24 +232,37 @@ def load_run(folder: str | Path) -> PlanRun:
                             manifest["market"]["manifest"])
     indices = np.concatenate([draws["first"], draws["first"] + np.cumsum(draws["steps"], axis=1, dtype=np.int64)],
                              axis=1).astype(np.int32)
-    frames = {attribute: _read(folder / f"{name}.parquet") for attribute, name in PORTFOLIO_FRAMES}
-    portfolios = PortfolioAnalysis(tuple(date.fromordinal(int(d)) for d in draws["dates"]), indices,
-                                   frames["historical"], frames["paths"], frames["outcomes"], frames["summary"],
-                                   manifest["portfolios"]["combined_shares"],
-                                   date.fromisoformat(manifest["portfolios"]["retirement_start"]))
-    base = {"rules": manifest["rules"], "market": market, "portfolios": portfolios, "folder": folder}
-    strategies = {}
-    for rule, info in manifest["strategies"].items():
-        own_plan = {**plan, "spending": {**plan["spending"], "rule": rule}}
-        strategies[rule] = _derived(folder / info["folder"], info, own_plan, base)
-    # As in a run, every strategy's PlanRun points to one shared dictionary that holds them all.
-    linked = {}
-    linked.update({rule: replace(each, strategies=linked) for rule, each in strategies.items()})
-    return next(iter(linked.values()))
+    target = tuple(date.fromordinal(int(d)) for d in draws["dates"])
+    retirement_start = date.fromisoformat(manifest["portfolios"]["retirement_start"])
+    saved = manifest.get("variants")
+    several = saved is not None
+    if not several:  # one portfolio: the plan as it was saved, and the files at the top of the folder
+        saved = {None: {"folder": ".", "strategies": manifest["strategies"],
+                        "combined_shares": manifest["portfolios"]["combined_shares"]}}
+    else:
+        plan = {**plan, "plan": {key: value for key, value in plan["plan"].items() if key != "portfolio"}}
+    variants = {}
+    for name, info in saved.items():
+        own = folder / info["folder"]
+        frames = {attribute: _read(own / f"{file}.parquet") for attribute, file in PORTFOLIO_FRAMES}
+        portfolios = PortfolioAnalysis(target, indices, frames["historical"], frames["paths"], frames["outcomes"],
+                                       frames["summary"], info["combined_shares"], retirement_start)
+        base = {"rules": manifest["rules"], "market": market, "portfolios": portfolios, "folder": folder}
+        held = portfolio_plan(plan, name) if several else plan
+        # As in a run, every strategy's PlanRun points to one shared dictionary that holds them all, and every
+        # portfolio's to one that holds each portfolio's first strategy.
+        linked = {}
+        for rule, each in info["strategies"].items():
+            own_plan = {**held, "spending": {**held["spending"], "rule": rule}}
+            linked[rule] = replace(_derived(own / each["folder"], each, own_plan, base), strategies=linked,
+                                   variants=variants if several else None)
+        variants[name] = next(iter(linked.values()))
+    return next(iter(variants.values()))
 
 
 def list_saved_runs(root: str | Path = DEFAULT_ROOT) -> list[dict]:
-    """Saved runs under ``root``, newest first: folder, plan name, when, paths, strategies, ledgers, size, files."""
+    """Saved runs under ``root``, newest first: folder, plan name, when, paths, strategies, compared portfolios,
+    ledgers, size, files."""
     root = Path(root)
     rows = []
     for folder in (sorted(root.iterdir()) if root.is_dir() else ()):
@@ -234,14 +276,16 @@ def list_saved_runs(root: str | Path = DEFAULT_ROOT) -> list[dict]:
         rows.append({"folder": folder, "name": manifest["plan"]["plan"]["name"], "saved_at": manifest["saved_at"],
                      "label": manifest.get("label", ""), "paths": manifest["plan"]["market"]["paths"],
                      "retirement_paths": manifest["plan"]["market"]["retirement_paths"],
-                     "strategies": list(manifest["strategies"]), "full_ledgers": manifest.get("full_ledgers", False),
+                     "strategies": list(manifest["strategies"]), "portfolios": list(manifest.get("variants", ())),
+                     "full_ledgers": manifest.get("full_ledgers", False),
                      "code": manifest.get("code", {}), "bytes": sum(f.stat().st_size for f in files),
                      "files": len(files)})
     return sorted(rows, key=lambda row: row["saved_at"], reverse=True)
 
 
 # Measured 12-13 November 2026 on a 50-year plan (Parquet, zstd): month-end balances and yearly rows take about
-# 0.58 kB per retirement path per strategy per year; one path's full daily ledger and events about 21 kB per year;
+# 0.58 kB per retirement path per strategy per year (and per compared portfolio); one path's full daily ledger and
+# events about 21 kB per year;
 # the delta-encoded draws about 0.02 kB per market path per year; the market history and portfolio tables ~3 MB.
 SUMMARY_BYTES_PER_PATH_YEAR = 580
 LEDGER_BYTES_PER_PATH_YEAR = 21_000
@@ -256,7 +300,7 @@ def estimate_bytes(plan: dict) -> tuple[int, int]:
     start, end, _ = horizon(plan)
     years = (end - start).days / 365.25
     market = plan["market"]
-    strategies = len(plan["spending"]["compare"])
+    strategies = len(plan["spending"]["compare"]) * (1 + len(plan.get("portfolios", ())))  # for every portfolio
     ledgers = market["retirement_paths"] * strategies
     base = FIXED_BYTES + years * (market["paths"] * DRAW_BYTES_PER_PATH_YEAR + ledgers * SUMMARY_BYTES_PER_PATH_YEAR
                                   + strategies * LEDGER_BYTES_PER_PATH_YEAR)  # each strategy's median-path ledger

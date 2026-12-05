@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from financial_simulations.data.plan_markets import load_plan_markets
+from financial_simulations.retirement.plan import slug
 
 
 PLANS_DIR = Path("plans")
@@ -57,8 +58,9 @@ def keep_sticky():
 
 
 def result_key(run, name):
-    """A key for one strategy's results: each compared strategy keeps its own choices (its paths differ)."""
-    return name if len(run.strategies or {}) <= 1 else f"{name}_{run.rule}"
+    """A key for one result: each compared portfolio and strategy keeps its own choices (its paths differ)."""
+    portfolio = f"_{slug(run.portfolio)}" if len(getattr(run, "variants", None) or {}) > 1 else ""
+    return name + portfolio + (f"_{run.rule}" if len(run.strategies or {}) > 1 else "")
 
 
 def load_into_session(plan, message):

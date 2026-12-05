@@ -1,15 +1,18 @@
-"""Side-by-side summaries of compared spending strategies, shared by the app and the PNG review plots (ADR 0045).
+"""Side-by-side summaries of compared spending strategies or portfolios, shared by the app and the PNG review plots
+(ADRs 0045 and 0064).
 
-Every strategy ran on the same market paths (ADR 0044), so a difference between two strategies' figures comes from
-the strategies alone. Amounts are in today's dollars. Medians and percentiles are taken across paths separately for
-each measure and each date or year, so they need not come from the same path.
+Every strategy and every portfolio ran on the same market paths (ADR 0044), so a difference between two columns
+comes from the strategy or the portfolio alone. Amounts are in today's dollars. Medians and percentiles are taken
+across paths separately for each measure and each date or year, so they need not come from the same path.
 """
 
 import numpy as np
 import pandas as pd
 
+from financial_simulations.reporting.palette import BOLD_SERIES
 from financial_simulations.retirement.flows import HOUSEHOLD
-from financial_simulations.retirement.outcomes import TIERS, full_age_pension_by_year, path_outcomes
+from financial_simulations.retirement.outcomes import (TIERS, full_age_pension_by_year, path_outcomes, retired_by_age,
+                                                       retirement_ages)
 
 
 # Short names and fixed colours by strategy, never by rank. The four colours are the first four slots of the
@@ -75,44 +78,89 @@ def _calculated(run) -> pd.DataFrame:
     return paths.loc[paths["Status"] != "unsupported"]
 
 
-def comparison_table(strategies: dict) -> pd.DataFrame:
-    """One row per measure, one column per strategy (by rule), plus the measure's kind."""
+def portfolio_colours(names) -> dict:
+    """Each compared portfolio's colour, by its position in the plan: the bold set's drawing order (ADR 0059)."""
+    return {name: BOLD_SERIES[i % len(BOLD_SERIES)] for i, name in enumerate(names)}
+
+
+def _retirement(key):
+    def how(run, outcomes):
+        summary = retirement_ages(run.plan, run.retirement_paths)
+        return np.nan if summary is None else summary[key]
+    return how
+
+
+# Extra rows for compared portfolios (ADR 0064). With a wealth target each portfolio retires at its own ages; kind
+# "age" is years. A fall is a negative share, so its 10th percentile is a deep fall.
+RETIREMENT_MEASURES = (
+    ("Retirement age: median", "age", _retirement("median")),
+    ("Retirement age: 10th percentile (early)", "age", _retirement("P10")),
+    ("Retirement age: 90th percentile (late)", "age", _retirement("P90")),
+    ("Paths that reached the wealth target early", "share", _retirement("reached")),
+)
+FALL_MEASURES = (
+    ("Largest fall in wealth: median", "share",
+     lambda run, outcomes: _quantile(_calculated(run)["Largest fall in wealth"], 0.5)),
+    ("Largest fall in wealth: 10th percentile", "share",
+     lambda run, outcomes: _quantile(_calculated(run)["Largest fall in wealth"], 0.1)),
+)
+
+
+def portfolio_measures(plan: dict) -> tuple:
+    """The rows for compared portfolios: when the paths retire (with a wealth target), the strategies' rows, and
+    the largest fall in wealth."""
+    return (*(RETIREMENT_MEASURES if plan["person"].get("retire_at_wealth") else ()), *MEASURES, *FALL_MEASURES)
+
+
+def comparison_table(strategies: dict, measures=MEASURES) -> pd.DataFrame:
+    """One row per measure, one column per strategy (by rule) or portfolio (by name), plus the measure's kind."""
     outcomes = {rule: path_outcomes(run.retirement_paths, run.retirement_annual, full_age_pension_by_year(run.plan))
                 for rule, run in strategies.items()}
     rows = []
-    for measure, kind, how in MEASURES:
+    for measure, kind, how in measures:
         rows.append({"Measure": measure, "Kind": kind,
                      **{rule: how(run, outcomes[rule]) for rule, run in strategies.items()}})
     return pd.DataFrame(rows)
 
 
-def wealth_lines(strategies: dict) -> pd.DataFrame:
+def retirement_age_lines(runs: dict, column: str = "Portfolio") -> pd.DataFrame:
+    """With a wealth target: the share of paths retired by each age, for each compared result. Empty without one."""
+    frames = []
+    for name, run in runs.items():
+        summary = retirement_ages(run.plan, run.retirement_paths)
+        if summary is not None:
+            frames.append(retired_by_age(summary["ages"]).assign(**{column: name}))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["Age", "Share retired", column])
+
+
+def wealth_lines(strategies: dict, column: str = "Strategy") -> pd.DataFrame:
     """Median and 10th-percentile total wealth at each month end, by strategy, today's dollars."""
     frames = []
     for rule, run in strategies.items():
         grouped = run.wealth_paths.groupby("Date")["Total wealth"]
         frame = pd.DataFrame({"Median": grouped.median(), "P10": grouped.quantile(0.1)}).reset_index()
-        frames.append(frame.assign(Strategy=rule))
+        frames.append(frame.assign(**{column: rule}))
     return pd.concat(frames, ignore_index=True)
 
 
-def yearly_medians(strategies: dict, flow: str = DEFAULT_FLOW, retired_only: bool = True) -> pd.DataFrame:
+def yearly_medians(strategies: dict, flow: str = DEFAULT_FLOW, retired_only: bool = True,
+                   column: str = "Strategy") -> pd.DataFrame:
     """The median of one money in and out flow in each financial year, across paths, by strategy.
 
     Outflows (spending and taxes) are positive amounts paid. ``retired_only`` keeps full retired years, where the
     strategies differ; before retirement every strategy is the same.
     """
-    column, sign = f"Flow: {flow}", -1.0 if flow in OUTFLOWS else 1.0
+    field, sign = f"Flow: {flow}", -1.0 if flow in OUTFLOWS else 1.0
     frames = []
     for rule, run in strategies.items():
         annual = run.retirement_annual
-        if column not in annual:
+        if field not in annual:
             continue
         if retired_only:
             annual = annual.loc[annual["Full retired year"]]
-        medians = (sign * annual[column]).groupby(annual["FY ending"]).median()
-        frames.append(pd.DataFrame({"FY ending": medians.index.astype(int), "Strategy": rule, "Value": medians.to_numpy()}))
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["FY ending", "Strategy", "Value"])
+        medians = (sign * annual[field]).groupby(annual["FY ending"]).median()
+        frames.append(pd.DataFrame({"FY ending": medians.index.astype(int), column: rule, "Value": medians.to_numpy()}))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["FY ending", column, "Value"])
 
 
 def available_flows(strategies: dict) -> list:

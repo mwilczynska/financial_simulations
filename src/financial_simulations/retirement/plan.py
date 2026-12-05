@@ -47,6 +47,11 @@ SAVING = ("surplus", "fixed")
 SPENDING_RULES = ("fixed", "guyton_klinger", "vanguard", "percent")
 RETIREMENT_START = ("same", "amount", "percent")
 WEALTH_MEASURES = ("total", "spendable")
+# Portfolios compared on the same market paths (ADR 0064): the plan's own and up to five others, each drawn in its
+# own colour. The plan's own is called ``plan.portfolio_name``.
+MAX_PORTFOLIOS = 6
+PORTFOLIO_NAME = "Current"
+PORTFOLIO_NAME_LENGTH = 30
 # Share of an investment property's rent kept after vacancy and management (engineering judgement, ADR 0054).
 RENT_KEPT = 0.90
 
@@ -149,7 +154,7 @@ def normalize_plan(raw: dict) -> dict:
         raise PlanError(["plan: must be a table of sections"])
     c = _Checker()
     known = {"schema_version", "plan", "person", "employment", "assets", "outside", "super", "spending", "pension", "assumptions",
-             "market", "year_to_date", "mortgage", "investment_property", "home", "franking"}
+             "market", "year_to_date", "mortgage", "investment_property", "home", "franking", "portfolios"}
     c.problems += [f"{k}: unknown section" for k in raw if k not in known]
     version = raw.get("schema_version", SCHEMA_VERSION)
     if version not in READABLE_VERSIONS:
@@ -165,7 +170,7 @@ def normalize_plan(raw: dict) -> dict:
     outside, super_, spending, pension, assumptions, market = (section(n) for n in ("outside", "super", "spending", "pension", "assumptions", "market"))
     year_to_date, mortgage, investment = section("year_to_date"), section("mortgage"), section("investment_property")
     home = section("home")
-    allowed = {"plan": {"name", "start_date", "years"},
+    allowed = {"plan": {"name", "start_date", "years", "portfolio_name", "portfolio"},
                "person": {"date_of_birth", "retirement_age", "private_hospital_cover", "homeowner", "other_assets",
                           "weekly_rent", "retire_at_wealth", "retire_at_wealth_measure", "earliest_retirement_age"},
                "employment": {"annual_salary", "salary_sacrifice_per_year", "salary_sacrifice_percent", "salary_indexed",
@@ -194,7 +199,9 @@ def normalize_plan(raw: dict) -> dict:
     plan = {"schema_version": SCHEMA_VERSION,
             "plan": {"name": c.text(meta, "name", "plan", "My plan"),
                      "start_date": c.day(meta, "start_date", "plan", RULES_START.isoformat()),
-                     "years": c.number(meta, "years", "plan", 10, low=1, high=60, integer=True)}}
+                     "years": c.number(meta, "years", "plan", 10, low=1, high=60, integer=True),
+                     # What the plan's own portfolio is called beside any others it is compared with (ADR 0064).
+                     "portfolio_name": c.text(meta, "portfolio_name", "plan", PORTFOLIO_NAME)}}
     if plan["plan"]["start_date"] and as_date(plan["plan"]["start_date"]) < RULES_START:
         c.problems.append("plan.start_date: rules start on 2026-07-01")
     plan["person"] = {"date_of_birth": c.day(person, "date_of_birth", "person"),
@@ -368,6 +375,10 @@ def normalize_plan(raw: dict) -> dict:
         c.problems.append("super.weights: an inside-super portfolio is required for current and future contributions")
     if plan["market"]["retirement_paths"] > plan["market"]["paths"]:
         c.problems.append("market.retirement_paths: cannot exceed market.paths")
+    plan["portfolios"] = _portfolios(c, raw.get("portfolios", []), plan["plan"]["portfolio_name"], names)
+    # A plan for one compared portfolio (``portfolio_plan``) carries ``plan.portfolio``; it is not part of a plan.
+    if "portfolio" in meta and meta["portfolio"] not in portfolio_names(plan):
+        c.problems.append(f"plan.portfolio: {meta['portfolio']} is not one of the compared portfolios")
     # Activity from 1 July to the day before the start (ADR 0036). A start after 1 July must confirm these amounts,
     # even when they are all zero, so that a part year is never assessed as if it were the whole year.
     plan["year_to_date"] = {"entered": c.flag(year_to_date, "entered", "year_to_date", False),
@@ -398,6 +409,63 @@ def _strategies(c, spending) -> list:
     if rule is not None and rule not in chosen:
         c.problems.append(f"spending.rule: {rule} is not one of the compared strategies")
     return [r for r in SPENDING_RULES if r in chosen]
+
+
+def _portfolios(c, entries, own: str, assets) -> list:
+    """``portfolios`` checked: other portfolios to compare with the plan's own (ADR 0064).
+
+    Each has a name and the outside and super weights that replace the plan's; an empty table keeps the plan's
+    weights for that account.
+    """
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        c.problems.append("portfolios: must be a list of tables, each with a name and outside or super weights")
+        return []
+    if len(entries) > MAX_PORTFOLIOS - 1:
+        c.problems.append(f"portfolios: at most {MAX_PORTFOLIOS - 1} besides the plan's own")
+    taken, out = {slug(own)}, []
+    for i, entry in enumerate(entries):
+        path = f"portfolios[{i}]"
+        c.problems.extend(f"{path}.{key}: unknown field" for key in entry if key not in ("name", "outside", "super"))
+        name = c.text(entry, "name", path, None)
+        if len(name) > PORTFOLIO_NAME_LENGTH:
+            c.problems.append(f"{path}.name: at most {PORTFOLIO_NAME_LENGTH} characters")
+        if name and slug(name) in taken:
+            c.problems.append(f"{path}.name: {name} is already the name of another portfolio")
+        taken.add(slug(name))
+        weights = {account: c.weights({"weights": entry.get(account, {})}, f"{path}.{account}", assets)
+                   for account in ("outside", "super")}
+        if not weights["outside"] and not weights["super"]:
+            c.problems.append(f"{path}: give the outside or the super weights that differ from the plan's own")
+        out.append({"name": name, **weights})
+    return out
+
+
+def portfolio_names(plan: dict) -> list:
+    """The compared portfolios' names: the plan's own first, then the others in their order."""
+    return [plan["plan"].get("portfolio_name", PORTFOLIO_NAME), *(p["name"] for p in plan.get("portfolios", ()))]
+
+
+def portfolio_label(plan: dict) -> str:
+    """The name of the portfolio a plan holds: the one ``portfolio_plan`` picked, or the plan's own."""
+    return plan["plan"].get("portfolio") or portfolio_names(plan)[0]
+
+
+def portfolio_plan(plan: dict, name: str) -> dict:
+    """A copy of a normalized plan that holds one compared portfolio: ``plan.portfolio`` names it (ADR 0064).
+
+    Another portfolio's weights replace the plan's outside and super weights; everything else is the plan's,
+    including today's balances and the cost base, which are taken as already held in that mix.
+    """
+    if "portfolio" in plan["plan"]:
+        raise ValueError("The plan already holds one compared portfolio.")
+    if name not in portfolio_names(plan):
+        raise ValueError(f"{name} is not one of the plan's compared portfolios.")
+    marked = {**plan, "plan": {**plan["plan"], "portfolio": name}}
+    for entry in plan.get("portfolios", ()):
+        if entry["name"] == name:
+            return {**marked, **{account: {**plan[account], "weights": dict(entry[account] or plan[account]["weights"])}
+                                 for account in ("outside", "super")}}
+    return marked
 
 
 def strategy_plan(plan: dict, rule: str) -> dict:
@@ -440,6 +508,10 @@ def plan_to_toml(plan: dict) -> str:
             if value is None:
                 continue
             lines.append(f"{key} = {_toml_value(value)}")
+        lines.append("")
+    for entry in plan["portfolios"]:
+        lines.append("[[portfolios]]")
+        lines += [f"{key} = {_toml_value(value)}" for key, value in entry.items() if value]
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

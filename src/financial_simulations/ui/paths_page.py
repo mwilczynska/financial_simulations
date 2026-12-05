@@ -508,7 +508,8 @@ def event_log(run, result, path):
     st.dataframe(events.loc[events["event"].isin(chosen)], width="stretch", hide_index=True, height=460,
                  column_config={"amount": money_column("amount")})
     st.caption("Nominal dollars, as the ledger records them.")
-    name = slug(run.plan["plan"]["name"]) + (f"-{run.rule}" if len(run.strategies or {}) > 1 else "")
+    name = (slug(run.plan["plan"]["name"]) + (f"-{slug(run.portfolio)}" if len(run.variants or {}) > 1 else "")
+            + (f"-{run.rule}" if len(run.strategies or {}) > 1 else ""))
     with st.container(horizontal=True):
         # Keyed per strategy: identical unkeyed buttons would clash.
         st.download_button("Daily ledger (CSV, nominal)", result.daily.to_csv(), f"{name}-path{path}-daily.csv", "text/csv",

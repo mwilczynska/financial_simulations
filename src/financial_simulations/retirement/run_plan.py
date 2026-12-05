@@ -10,13 +10,15 @@ import pandas as pd
 from financial_simulations.data.plan_markets import plan_markets
 from financial_simulations.reporting.ledger import write_ledger_report
 from financial_simulations.reporting.plan import (write_comparison_plots, write_outcome_plot,
-                                                  write_path_markets_plot, write_portfolio_plots,
-                                                  write_retirement_age_plot, write_retirement_plots)
+                                                  write_path_markets_plot, write_portfolio_comparison,
+                                                  write_portfolio_plots, write_retirement_age_plot,
+                                                  write_retirement_plots)
 from financial_simulations.retirement.path_markets import path_markets
 from financial_simulations.retirement.analysis import QUANTILES, analyse_portfolios, target_observations
 from financial_simulations.retirement.ledger import LedgerResult
 from financial_simulations.retirement.paths import SERIES, plan_ledger, run_ledgers, worker_count
-from financial_simulations.retirement.plan import build_inputs, normalize_plan, plan_to_toml, slug, strategy_plan
+from financial_simulations.retirement.plan import (build_inputs, normalize_plan, plan_to_toml, portfolio_label,
+                                                   portfolio_names, portfolio_plan, slug, strategy_plan)
 from financial_simulations.runner import code_manifest
 from financial_simulations.rules.au.parameters import UnsupportedRule
 
@@ -26,12 +28,17 @@ DEFAULT_ROOT = Path("output") / "plans"
 
 @dataclass(frozen=True)
 class PlanRun:
-    """One spending strategy's results; the portfolio analysis and market are shared by every compared strategy."""
+    """One spending strategy's results for one portfolio.
 
-    plan: dict  # the normalized plan for the strategy that was run: spending.rule names it
+    The portfolio analysis is shared by that portfolio's compared strategies, and the market by every result.
+    """
+
+    # The normalized plan for the strategy that was run: spending.rule names it. With several compared portfolios it
+    # holds this portfolio's weights and plan.portfolio names it (ADR 0064).
+    plan: dict
     result: LedgerResult
     notes: list
-    folder: Path | None  # the run's output folder (shared by every strategy)
+    folder: Path | None  # this portfolio's output folder (shared by its strategies)
     rules_manifest: dict
     market: object
     portfolios: object
@@ -48,10 +55,17 @@ class PlanRun:
     # and the saved folder.
     saved_ledgers: object | None = None
     saved_from: Path | None = None
+    # With several compared portfolios (ADR 0064): each portfolio's first-strategy PlanRun by name, the plan's own
+    # first. Every path's market draw is the same for all of them. ``None`` for a plan with one portfolio.
+    variants: dict | None = None
 
     @property
     def rule(self) -> str:
         return self.plan["spending"]["rule"]
+
+    @property
+    def portfolio(self) -> str:
+        return portfolio_label(self.plan)
 
 
 # One strategy's output files. With several strategies they go in strategies/<rule>/ (ADR 0044), and the comparison
@@ -60,6 +74,13 @@ STRATEGY_FILES = ("daily.csv", "events.csv", "annual.json", "ledger.png", "retir
                   "retirement_annual.csv", "retirement_range.png", "retirement_flows.png", "retirement_outcomes.png",
                   "retirement_markets.png", "retirement_age.png")
 COMPARISON_FILES = ("comparison_summary.csv", "comparison_wealth.png", "comparison_spending.png")
+# One portfolio's own tables and plots. With several portfolios the plan's own keeps the plan folder and each other
+# portfolio gets portfolios/<name>/, laid out the same way (ADR 0064).
+PORTFOLIO_FILES = ("portfolio_summary.csv", "portfolio_history.csv", "portfolio_bands.csv", "portfolio_outcomes.csv",
+                   "portfolio_history.png", "portfolio_future.png", "portfolio_distributions.png")
+# The compared portfolios side by side for one strategy: beside that strategy's files in the plan's own folder.
+PORTFOLIO_COMPARISON_FILES = ("portfolio_comparison_summary.csv", "portfolio_comparison_wealth.png",
+                              "portfolio_comparison_spending.png", "portfolio_comparison_retirement_age.png")
 
 
 def ledger_for_path(plan: dict, market, portfolios, path: int) -> LedgerResult:
@@ -72,7 +93,7 @@ def _bands(dates, frame_rows, name) -> pd.DataFrame:
     return pd.DataFrame({"Date": dates, "Series": name, "P05": q[0], "P25": q[1], "P50": q[2], "P75": q[3], "P95": q[4]})
 
 
-def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, strategies) -> PlanRun:
+def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, strategies, variants=None) -> PlanRun:
     """One strategy's bands, tables and representative ledger from its path summaries."""
     label = run_for["spending"]["rule"].replace("_", " ")
     outcome_frame = pd.DataFrame([s[0] for s in summaries])
@@ -106,7 +127,8 @@ def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, 
         notes.append(f"Retirement results use {len(complete)} calculated paths; tail percentiles and shortfall rates move "
                      "noticeably between seeds below about 100 paths.")
     return PlanRun(run_for, result, notes, folder, rules, market, portfolios, outcome_frame, retirement_bands,
-                   representative, account_bands, retirement_annual, wealth_paths, path_series, strategies)
+                   representative, account_bands, retirement_annual, wealth_paths, path_series, strategies,
+                   variants=variants)
 
 
 def _clear_strategy_files(folder: Path) -> None:
@@ -133,15 +155,67 @@ def _write_strategy(run: PlanRun, folder: Path, manifest: dict) -> None:
                             run.representative_path, run.result.retirement_date)
 
 
+def _clear_portfolio_folder(folder: Path) -> None:
+    """Remove a portfolio's files left by an earlier run that compared it, and its folder if that empties it."""
+    nested = folder / "strategies"
+    for old in (nested.iterdir() if nested.is_dir() else ()):
+        for name in PORTFOLIO_COMPARISON_FILES:
+            (old / name).unlink(missing_ok=True)
+        _clear_strategy_files(old)
+    _clear_strategy_files(nested)
+    for name in (*PORTFOLIO_FILES, *COMPARISON_FILES, *PORTFOLIO_COMPARISON_FILES):
+        (folder / name).unlink(missing_ok=True)
+    _clear_strategy_files(folder)
+
+
+def _write_portfolio(folder: Path, plan: dict, portfolios, strategies: dict, manifest: dict) -> dict:
+    """Write one portfolio's tables and plots and each of its strategies' files; return the strategies' index.
+
+    One strategy keeps the original layout; several each get strategies/<rule>/. Files from a run with the other
+    layout are removed so the folder never mixes the two.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, frame in (("portfolio_summary", portfolios.summary), ("portfolio_history", portfolios.historical),
+                        ("portfolio_bands", portfolios.paths), ("portfolio_outcomes", portfolios.outcomes)):
+        frame.to_csv(folder / f"{name}.csv", index=False, lineterminator="\n")
+    write_portfolio_plots(folder, plan, portfolios)
+    nested = folder / "strategies"
+    for old in (folder, *(nested.iterdir() if nested.is_dir() else ())):  # rewritten below when still compared
+        for name in PORTFOLIO_COMPARISON_FILES:
+            (old / name).unlink(missing_ok=True)
+    if len(strategies) == 1:
+        (run,) = strategies.values()
+        for old in (nested.iterdir() if nested.is_dir() else ()):
+            _clear_strategy_files(old)
+        _clear_strategy_files(nested)
+        for name in COMPARISON_FILES:
+            (folder / name).unlink(missing_ok=True)
+        _write_strategy(run, folder, manifest)
+        return {run.rule: {"folder": ".", "representative_path": run.representative_path}}
+    for name in STRATEGY_FILES:
+        (folder / name).unlink(missing_ok=True)
+    for old in (nested.iterdir() if nested.is_dir() else ()):
+        if old.name not in strategies:
+            _clear_strategy_files(old)
+    write_comparison_plots(folder, plan, strategies)
+    index = {}
+    for rule, run in strategies.items():
+        _write_strategy(run, nested / rule, manifest)
+        index[rule] = {"folder": f"strategies/{rule}", "representative_path": run.representative_path}
+    return index
+
+
 def run_plan(plan: dict, output_root: str | Path | None = DEFAULT_ROOT, *, market=None, progress=None,
              workers: int | None = None) -> PlanRun:
     """Resample entered portfolios, then run every compared spending strategy's daily tax ledger on shared draws.
 
-    Returns the first compared strategy's ``PlanRun``; ``strategies`` holds every strategy's, by rule. Each path's
-    market draw is the same for every strategy, so differences between strategies come from the strategies alone.
+    Returns the first compared strategy's ``PlanRun`` for the plan's own portfolio; ``strategies`` holds every
+    strategy's, by rule. Each path's market draw is the same for every strategy, so differences between strategies
+    come from the strategies alone. A plan that compares portfolios (ADR 0064) runs each of them the same way on
+    the same draws; ``variants`` then holds each portfolio's first-strategy ``PlanRun`` by name.
     ``progress(fraction, message)`` reports each stage: portfolio sampling and compounding (0-35%), the daily tax
-    ledgers (35-95%) and saving (95-100%). ``workers`` sets the number of ledger processes; ``None`` chooses
-    automatically (``worker_count``).
+    ledgers (35-95%) and saving (95-100%), once through for each portfolio. ``workers`` sets the number of ledger
+    processes; ``None`` chooses automatically (``worker_count``).
     """
     tell = progress or (lambda fraction, message: None)
     plan = normalize_plan(plan)
@@ -150,29 +224,44 @@ def run_plan(plan: dict, output_root: str | Path | None = DEFAULT_ROOT, *, marke
         raise ValueError(f"The supplied histories are in {market.path.currency}, but the plan measures returns in "
                          f"{plan['market']['currency']}.")
     target = target_observations(plan, market)
-    portfolios = analyse_portfolios(plan, market, target, lambda f, m: tell(0.35 * f, m))
+    names = portfolio_names(plan)
+    several = len(names) > 1
     cpi = plan["assumptions"]["cpi_annual"]
-    plans = [strategy_plan(plan, rule) for rule in plan["spending"]["compare"]]
-    _, _, years, notes = build_inputs(plans[0], market=market, returns=portfolios.returns_for(market, 0))
     paths = plan["market"]["retirement_paths"]
-    workers, limited = worker_count(paths * len(plans), workers)
-    if limited:
-        notes.append(limited)
-    tell(0.35, f"Starting the daily tax ledgers on {workers} worker process{'es' if workers != 1 else ''} (the first "
-               "run also starts them, which takes a few seconds)")
-    each = f" ({paths} paths × {len(plans)} strategies)" if len(plans) > 1 else " paths"
-    ledgers = lambda done, total: tell(0.35 + 0.6 * done / total, f"Daily tax ledgers: {done} of {total}{each}")
-    by_rule = run_ledgers(plans, market, portfolios, cpi, ledgers, workers)
-    tell(0.95, "Summarising paths and saving reports")
-    rules = {fy: r.manifest() for fy, r in years.items()}
+    count = len(plan["spending"]["compare"])
+    workers, limited = worker_count(paths * count, workers)
     folder = Path(output_root) / slug(plan["plan"]["name"]) if output_root is not None else None
-    strategies = {}
-    for run_for in plans:
-        rule = run_for["spending"]["rule"]
-        strategies[rule] = _strategy_run(run_for, by_rule[rule], notes, folder, rules, market, portfolios, strategies)
+    variants, held, indices, rules = {}, {}, None, None
+    for position, name in enumerate(names):
+        # This portfolio's share of the progress bar; the stages inside it keep their proportions.
+        stage = lambda fraction, message, position=position, name=name: tell(
+            (0.95 * position + fraction) / len(names), (f"{name}: " if several else "") + message)
+        own = portfolio_plan(plan, name) if several else plan
+        portfolios = analyse_portfolios(own, market, target, lambda f, m: stage(0.35 * f, m), indices)
+        indices = portfolios.indices  # the same draws for every portfolio
+        plans = [strategy_plan(own, rule) for rule in plan["spending"]["compare"]]
+        _, _, years, notes = build_inputs(plans[0], market=market, returns=portfolios.returns_for(market, 0))
+        if limited:
+            notes.append(limited)
+        stage(0.35, f"Starting the daily tax ledgers on {workers} worker process{'es' if workers != 1 else ''} (the "
+                    "first run also starts them, which takes a few seconds)")
+        each = f" ({paths} paths × {count} strategies)" if count > 1 else " paths"
+        ledgers = lambda done, total: stage(0.35 + 0.6 * done / total, f"Daily tax ledgers: {done} of {total}{each}")
+        by_rule = run_ledgers(plans, market, portfolios, cpi, ledgers, workers)
+        rules = {fy: r.manifest() for fy, r in years.items()}
+        own_folder = None if folder is None else folder if position == 0 else folder / "portfolios" / slug(name)
+        strategies = {}
+        for run_for in plans:
+            rule = run_for["spending"]["rule"]
+            strategies[rule] = _strategy_run(run_for, by_rule[rule], notes, own_folder, rules, market, portfolios,
+                                             strategies, variants if several else None)
+        held[name] = (own, portfolios, strategies, notes)
+        variants[name] = next(iter(strategies.values()))
+    tell(0.95, "Summarising paths and saving reports")
     if folder is not None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "plan.toml").write_text(plan_to_toml(plan), encoding="utf-8", newline="\n")
+        _, _, _, notes = held[names[0]]
         manifest = {"plan": plan["plan"], "notes": notes, "rules": rules, "code": code_manifest(),
                     "market": market.manifest, "sampler": {"method": "stationary", **plan["market"],
                                                              "target_calendar": ("weekdays evenly thinned to the history's observations "
@@ -181,36 +270,29 @@ def run_plan(plan: dict, output_root: str | Path | None = DEFAULT_ROOT, *, marke
                                                                  "AUD returns; USD histories converted at AUDUSD spot"
                                                                  if market.path.currency == "AUD" else
                                                                  "USD returns applied as an explicit AUD proxy")}}
-        for name, frame in (("asset_summary", market.asset_summary), ("portfolio_summary", portfolios.summary),
-                            ("portfolio_history", portfolios.historical), ("portfolio_bands", portfolios.paths),
-                            ("portfolio_outcomes", portfolios.outcomes)):
-            frame.to_csv(folder / f"{name}.csv", index=False, lineterminator="\n")
+        market.asset_summary.to_csv(folder / "asset_summary.csv", index=False, lineterminator="\n")
         (folder / "portfolio_annual.csv").unlink(missing_ok=True)  # written by earlier versions; no longer calculated
-        write_portfolio_plots(folder, plan, portfolios)
-        # One strategy keeps the original layout; several each get strategies/<rule>/. Files from a run with the
-        # other layout are removed so the folder never mixes the two.
-        nested = folder / "strategies"
-        if len(strategies) == 1:
-            (run,) = strategies.values()
-            for old in (nested.iterdir() if nested.is_dir() else ()):
-                _clear_strategy_files(old)
-            _clear_strategy_files(nested)
-            for name in COMPARISON_FILES:
-                (folder / name).unlink(missing_ok=True)
-            _write_strategy(run, folder, manifest)
-            manifest["spending_strategies"] = {run.rule: {"folder": ".", "representative_path": run.representative_path}}
-        else:
-            for name in STRATEGY_FILES:
-                (folder / name).unlink(missing_ok=True)
-            for old in (nested.iterdir() if nested.is_dir() else ()):
-                if old.name not in strategies:
-                    _clear_strategy_files(old)
-            write_comparison_plots(folder, plan, strategies)
-            manifest["spending_strategies"] = {}
-            for rule, run in strategies.items():
-                _write_strategy(run, nested / rule, manifest)
-                manifest["spending_strategies"][rule] = {"folder": f"strategies/{rule}",
-                                                         "representative_path": run.representative_path}
+        others = folder / "portfolios"
+        for old in (list(others.iterdir()) if others.is_dir() else ()):  # portfolios an earlier run compared
+            if old.name not in {slug(name) for name in names[1:]}:
+                _clear_portfolio_folder(old)
+        index = {}
+        for name, (own, portfolios, strategies, notes) in held.items():
+            own_folder = strategies[plan["spending"]["compare"][0]].folder
+            index[name] = {"folder": own_folder.relative_to(folder).as_posix(),
+                           "outside": own["outside"]["weights"], "super": own["super"]["weights"],
+                           "spending_strategies": _write_portfolio(
+                               own_folder, own, portfolios, strategies,
+                               {**manifest, "notes": notes, **({"portfolio": name} if several else {})})}
+        if others.is_dir() and not any(others.iterdir()):
+            others.rmdir()
+        manifest["spending_strategies"] = index[names[0]]["spending_strategies"]
+        if several:
+            manifest["portfolios"] = index
+            # The portfolios side by side, once for each strategy, beside that strategy's own files.
+            for rule, info in manifest["spending_strategies"].items():
+                write_portfolio_comparison(folder / info["folder"], plan,
+                                           {name: run.strategies[rule] for name, run in variants.items()})
         (folder / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8",
                                               newline="\n")
-    return strategies[plans[0]["spending"]["rule"]]
+    return variants[names[0]]
