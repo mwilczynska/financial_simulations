@@ -103,6 +103,24 @@ version 3 files, which have no `market.currency` and load as `USD` (ADR 0061).
 | `[investment_property]` | `value` (0 = none), `weekly_rent`, `loan`; with defaults `growth` (0.04), `interest_rate` (0.06), `years` (25), `interest_only_years` (0), `running_costs` (0.015 of value a year), `losses_offset_salary` (false), `move_in_date` (optional; ADR 0055) ([investment property](investment-property.md), ADR 0054) |
 | `[market]` | Portfolio path count, retirement path count, seed, mean block length, `currency` (`AUD` or `USD`) |
 
+**Retiring at a wealth target** ([ADR 0063](../decisions/0063-retire-at-a-wealth-target.md)). `[person]` has
+`retire_at_wealth` (today's dollars; 0, the default, retires at `retirement_age` on every path),
+`retire_at_wealth_measure` (`total` or `spendable`) and `earliest_retirement_age` (0 = none). With a target, each
+market path retires on the day after its wealth in today's dollars first closes at or above the amount, not before
+the earliest age and at `retirement_age` at the latest ([retirement-ledger.md](retirement-ledger.md) gives the
+rule and why the calculation is exact). `wealth_target(plan)` builds the ledger's target with the CPI assumption as
+its growth, and `retiring_on(plan, scenario, years, day)` gives the scenario for a retirement date: the same
+scenario with the date moved and the pension starting on the later of `pension.start_age` and the date super
+becomes accessible. Compared strategies retire on the same date on each path.
+
+Each path's outcome row has `Retirement date` and `Retirement age` (whole years at the last birthday plus the
+fraction of the year to the next). With a target, `retirement_ages` gives the median age, the 10th and 90th
+percentiles and the share of paths that reached the target before the latest age; the Outcomes page shows them in
+a *When you retire* card with the share of paths retired by each age, and `retirement_age.png` shows the same
+figures. Life-event markers use the paths' median retirement date on charts across paths ("Retire at 57.8
+(median)"), a path's own date on its charts, and "Retire by" the latest age on the portfolio-only charts.
+A path's full retired years, wealth at retirement and starting spending are measured from its own date.
+
 **Spending strategies** ([ADR 0043](../decisions/0043-compared-spending-strategies-in-the-plan.md)). A normalized
 plan lists its compared strategies in `spending.compare` and has no single rule. `strategy_plan(plan, rule)`
 returns a copy with `spending.rule` set, and `build_inputs` uses that rule (a plan comparing one strategy needs

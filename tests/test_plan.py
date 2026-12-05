@@ -671,3 +671,107 @@ def test_strategy_comparison_measures_follow_their_definitions():
     lines = wealth_lines(strategies)
     assert lines.loc[lines["Strategy"] == "fixed", "Median"].item() == 2.0
 
+
+
+def test_a_wealth_target_sets_each_paths_retirement_date(tmp_path, processed_fixture):
+    """ADR 0063: retirement is the day after wealth first reaches the target, found path by path."""
+    from financial_simulations.retirement.ledger import WealthTarget, run_ledger
+    from financial_simulations.retirement.paths import strategy_ledgers
+    from financial_simulations.retirement.plan import retiring_on, strategy_plan, wealth_target
+    from financial_simulations.rules.au.superannuation import access_date, birthday
+
+    plan = default_plan()  # born 15 September 1972; starts 1 July 2026 with 1,115,000 dollars
+    assert wealth_target(normalize_plan(plan)) is None
+    plan["person"].update(retirement_age=62, retire_at_wealth=1_250_000.0, earliest_retirement_age=54)
+    plan["spending"].update(compare=["fixed", "percent"], retirement="percent")
+    plan["market"].update(paths=16, retirement_paths=3)
+    plan = normalize_plan(plan)
+    target = wealth_target(plan)
+    assert target == WealthTarget(1_250_000.0, 0.025, "total", date(2026, 9, 15))
+    with pytest.raises(PlanError, match="earliest_retirement_age"):
+        normalize_plan({**plan, "person": {**plan["person"], "earliest_retirement_age": 63}})
+    assert load_plan_text(plan_to_toml(plan), "plan.toml") == plan
+
+    market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
+    run = run_plan(plan, tmp_path, market=market)
+    assert any("Retirement is the day after total wealth first closes at or above 1,250,000 dollars" in note
+               for note in run.notes)
+    dates = {rule: s.retirement_paths.set_index("Path")["Retirement date"] for rule, s in run.strategies.items()}
+    assert (dates["fixed"] == dates["percent"]).all()
+    assert dates["fixed"].between("2026-09-15", "2034-09-14").all()  # the target, before the latest age of 62
+    ages = run.retirement_paths.set_index("Path")["Retirement age"]
+    assert ages.between(54, 62).all() and ages.iloc[0] == pytest.approx(
+        (date.fromisoformat(dates["fixed"].iloc[0]) - date(1972, 9, 15)).days / 365.25, abs=0.01)
+    assert run.result.retirement_date.isoformat() == dates["fixed"].loc[run.representative_path]
+    # The summary, the markers and the plot (the app's card and the PNG read the same summary).
+    from financial_simulations.retirement.flows import median_retirement, milestones
+    from financial_simulations.retirement.outcomes import retired_by_age, retirement_ages
+
+    summary = retirement_ages(plan, run.retirement_paths)
+    assert summary["reached"] == 1.0 and summary["latest"] == 62 and list(summary["ages"]) == sorted(ages)
+    assert summary["P10"] <= summary["median"] <= summary["P90"]
+    assert retired_by_age(summary["ages"])["Share retired"].tolist() == pytest.approx([1 / 3, 2 / 3, 1.0])
+    middle = median_retirement(plan, run.retirement_paths)
+    assert middle.isoformat() == sorted(dates["fixed"])[1]
+    end = date(2036, 6, 30)
+    assert milestones(plan, date(2026, 7, 1), end)["Event"].str.contains("Retire by 62").any()
+    assert milestones(plan, date(2026, 7, 1), end, middle, typical=True)["Event"].str.contains(
+        r"Retire at 5\d\.\d \(median\)").any()
+    assert milestones(default_plan(), date(2026, 7, 1), end, date(2027, 9, 15), typical=True)["Event"].tolist()[0] == "Retire at 55"
+    assert retirement_ages(normalize_plan(default_plan()), run.retirement_paths) is None
+    for rule in run.strategies:
+        assert (run.folder / "strategies" / rule / "retirement_age.png").exists()
+
+    # Each path's ledger is the ordinary ledger for the retirement date its target arrived at.
+    plans = [strategy_plan(plan, rule) for rule in plan["spending"]["compare"]]
+    start, born = date(2026, 7, 1), plan["person"]["date_of_birth"]
+    for path in range(2):
+        returns = run.portfolios.returns_for(market, path)
+        for (rule, result), one in zip(strategy_ledgers(plans, market, returns), plans):
+            assert result.retirement_date.isoformat() == dates[rule].loc[path]
+            inputs, scenario, years, _ = build_inputs(one, market=market, returns=returns)
+            moved = retiring_on(one, scenario, years, result.retirement_date)
+            assert moved.person.retirement_date == result.retirement_date
+            assert moved.pension.commence == max(birthday(born, 60), access_date(born, years["2026-27"],
+                                                                                 result.retirement_date))
+            own = run_ledger(inputs, moved, years)
+            pd.testing.assert_frame_equal(result.daily, own.daily, check_exact=True)
+            pd.testing.assert_frame_equal(result.events, own.events, check_exact=True)
+            assert result.annual == own.annual and result.outstanding == own.outstanding
+            # Wealth in today's dollars reached the target at the close before the retirement date, and not earlier
+            # on a day from the one before the earliest date.
+            row = (result.retirement_date - start).days - 1
+            real = result.daily["total"].to_numpy() / 1.025 ** (np.arange(len(result.daily)) / 365.25)
+            first = (target.earliest - start).days - 1
+            assert real[row] >= 1_250_000 * (1 - 1e-12) and (real[first:row] < 1_250_000).all()
+
+
+@pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
+                    reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
+def test_app_shows_when_the_paths_retire_for_a_wealth_target(tmp_path, monkeypatch, processed_fixture):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("FINANCIAL_DATASETS_PROCESSED", str(processed_fixture))
+    monkeypatch.setenv("FINANCIAL_SIMULATIONS_WORKERS", "1")
+    monkeypatch.chdir(tmp_path)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
+                            default_timeout=120)
+    app.run()
+    assert app.selectbox(key="retire_at_wealth_measure__0").disabled  # no target yet
+    app.number_input(key="retire__0").set_value(60)
+    app.number_input(key="retire_at_wealth__0").set_value(1_250_000.0)
+    app.number_input(key="paths__0").set_value(16)
+    app.number_input(key="retirement_paths__0").set_value(3).run()
+    app.button(key="run_sidebar").click().run()
+    assert not app.exception and not app.error
+    assert app.session_state.plan["person"]["retire_at_wealth"] == 1_250_000.0
+    paths = app.session_state.result.retirement_paths
+    assert paths["Retirement age"].between(53.7, 59.9).all()  # every path reached the target before 60
+    labels = [metric.label for metric in app.metric]
+    assert "Median retirement age" in labels and "Reached the target early" in labels
+    assert len(app.get("vega_lite_chart")) == 3  # the share retired by each age, above the two wealth charts
+    assert (tmp_path / "output" / "plans" / "example-early-retirement" / "retirement_age.png").exists()
+    app.session_state["page"] = "Paths"
+    app.run()
+    assert not app.exception

@@ -262,6 +262,32 @@ copy of it. Each result equals that scenario's own `run_ledger`. When the retire
 outside the run, each scenario runs in full. The planner uses it for the strategies compared on one market draw
 ([plan-and-app.md](plan-and-app.md)).
 
+**Retiring at a wealth target** ([ADR 0063](../decisions/0063-retire-at-a-wealth-target.md)).
+`WealthTarget(amount, growth, measure, earliest)` asks for retirement on the day after wealth first closes at or
+above a target. On day *n* of the run (the first day is 0) the target is
+
+    amount x (1 + growth) ** (n / 365.25)
+
+so with `growth` set to the CPI assumption the amount is in today's dollars. `measure` names the daily column
+compared with it, `total` or `spendable`. A close counts when the next day is in the run, is not before `earliest`
+and is before the scenario's own retirement date, which stays the latest date. Every calendar day's close is
+checked, observation day or not.
+
+`run_ledger_branches(path, scenarios, rules_by_year, target=..., retiring=...)` runs the first scenario until such
+a close, keeps the state at the start of the next day *d*, calls `retiring(d)` for the scenarios with retirement
+date *d*, and continues each from the kept state. Each result is the ledger `run_ledger` gives for the scenario
+`retiring` returned, and `LedgerResult.retirement_date` is *d*. This rests on one property: the days before a
+retirement date are the same whatever that date is. Pay, withholding, contributions, saving and spending before
+retirement do not look ahead to it. Super access does depend on it, but a day before both candidate dates is
+either past the 65th birthday, when access is unrestricted for both, or before access for both. The caller must
+give each scenario what follows from its date; the planner moves the pension's start to the later of the age
+asked for and the access date. When the target is never reached the scenarios run as given.
+
+Example: a target of $1,250,000 at 2.5% inflation is $1,250,000 x 1.025 ** (400 / 365.25) = $1,284,264 on day 400.
+If total wealth first closes at or above the day's target on day 400, the retirement date is day 401: no pay is
+received from that day, the month's retirement spending starts on the next first of the month, and with a
+percentage start it is the starting rate times spendable wealth at the close of the day before that date.
+
 **Checking that nothing changed.** `scripts/ledger_reference.py write FILE` records a fingerprint (a SHA-256 of the
 exact bytes of each numeric column and of the text of every other value) of each ledger's daily frame, event log,
 yearly records and outstanding items, and of each path summary, for a set of invented plans that between them use

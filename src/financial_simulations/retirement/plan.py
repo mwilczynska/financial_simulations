@@ -13,6 +13,7 @@ converts Australian-dollar histories and applies the US-dollar returns to the
 Australian-dollar ledger as a stated proxy (ADR 0061).
 """
 
+from dataclasses import replace
 from datetime import date, timedelta
 from importlib.resources import files
 import json
@@ -28,7 +29,8 @@ from financial_simulations.data.plan_markets import CURRENCIES, plan_markets, ti
 from financial_simulations.markets.calendar import observation_calendar, observations_per_year
 from financial_simulations.markets.path import MarketPath
 from financial_simulations.retirement.ledger import (AssetIncome, Employment, Home, InvestmentProperty, LedgerScenario,
-                                                     Mortgage, OpeningYear, Parcel, Pension, Person, SpendingRule)
+                                                     Mortgage, OpeningYear, Parcel, Pension, Person, SpendingRule,
+                                                     WealthTarget)
 from financial_simulations.rules.au.parameters import financial_year_of, load_ruleset
 from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
 from financial_simulations.rules.au.age_pension import maximum_rate
@@ -44,6 +46,7 @@ REBALANCE = ("annual", "none")
 SAVING = ("surplus", "fixed")
 SPENDING_RULES = ("fixed", "guyton_klinger", "vanguard", "percent")
 RETIREMENT_START = ("same", "amount", "percent")
+WEALTH_MEASURES = ("total", "spendable")
 # Share of an investment property's rent kept after vacancy and management (engineering judgement, ADR 0054).
 RENT_KEPT = 0.90
 
@@ -164,7 +167,7 @@ def normalize_plan(raw: dict) -> dict:
     home = section("home")
     allowed = {"plan": {"name", "start_date", "years"},
                "person": {"date_of_birth", "retirement_age", "private_hospital_cover", "homeowner", "other_assets",
-                          "weekly_rent"},
+                          "weekly_rent", "retire_at_wealth", "retire_at_wealth_measure", "earliest_retirement_age"},
                "employment": {"annual_salary", "salary_sacrifice_per_year", "salary_sacrifice_percent", "salary_indexed",
                               "first_payday"},
                "outside": {"cash", "cash_buffer", "investment_balance", "opening_cost_base", "opening_acquired", "weights",
@@ -199,7 +202,16 @@ def normalize_plan(raw: dict) -> dict:
                       "private_hospital_cover": c.flag(person, "private_hospital_cover", "person", True),
                       # Age Pension assets test: the home is exempt; other_assets are cars, contents and the like.
                       "homeowner": c.flag(person, "homeowner", "person", True),
-                      "other_assets": c.number(person, "other_assets", "person", 0.0, low=0, high=1e8)}
+                      "other_assets": c.number(person, "other_assets", "person", 0.0, low=0, high=1e8),
+                      # Retire once wealth reaches this many of today's dollars (ADR 0063); 0 retires at retirement_age,
+                      # which is otherwise the latest age. The measure is total or spendable wealth.
+                      "retire_at_wealth": c.number(person, "retire_at_wealth", "person", 0.0, low=0, high=1e10),
+                      "retire_at_wealth_measure": c.choice(person, "retire_at_wealth_measure", "person", "total",
+                                                           WEALTH_MEASURES),
+                      "earliest_retirement_age": c.number(person, "earliest_retirement_age", "person", 0, low=0, high=80,
+                                                          integer=True)}
+    if plan["person"]["earliest_retirement_age"] > plan["person"]["retirement_age"]:
+        c.problems.append("person.earliest_retirement_age: cannot be after person.retirement_age, the latest age")
     plan["employment"] = {"annual_salary": c.number(employment, "annual_salary", "employment", 0.0, low=0, high=1e8),
                           "salary_sacrifice_per_year": c.number(employment, "salary_sacrifice_per_year", "employment", 0.0, low=0, high=1e7),
                           "salary_sacrifice_percent": c.number(employment, "salary_sacrifice_percent", "employment", 0.0, low=0, high=1),
@@ -514,16 +526,25 @@ def build_inputs(plan: dict, *, market=None, returns=None):
     years = project_rulesets(load_ruleset("2026-27"), financial_year_of(end),
                              ProjectionAssumptions(plan["assumptions"]["cpi_annual"], plan["assumptions"]["wage_growth_annual"]))
     opening = opening_year(plan, start, years[financial_year_of(start)])
-    pension = None
-    if plan["pension"]["start_age"] > 0:
-        requested = max(start, birthday(plan["person"]["date_of_birth"], int(plan["pension"]["start_age"])))
+    pension, access = _pension(plan, person, start, years)
+    target = wealth_target(plan)
+    if target is not None:
+        measure = "total wealth" if target.measure == "total" else "spendable wealth (without an investment property)"
+        notes.append(f"Retirement is the day after {measure} first closes at or above {target.amount:,.0f} dollars "
+                     "(today's dollars), found on each market path separately"
+                     + (f", not before age {plan['person']['earliest_retirement_age']}"
+                        if plan["person"]["earliest_retirement_age"] else "")
+                     + f" and no later than age {plan['person']['retirement_age']}.")
+    if pension is not None and pension.commence > max(start, birthday(person.born, int(plan["pension"]["start_age"]))):
         # A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032).
-        access = access_date(person.born, next(iter(years.values())), person.retirement_date)
-        if requested < access:
+        if target is None:
             notes.append(f"The pension was set to start at age {int(plan['pension']['start_age'])}, before super becomes "
                          f"accessible on {access:%d %B %Y}. It starts on that day instead; a transition-to-retirement "
                          "pension while still working is not modelled.")
-        pension = Pension(max(requested, access), None if plan["pension"]["transfer_all"] else plan["pension"]["amount"])
+        else:
+            notes.append(f"The pension is set to start at age {int(plan['pension']['start_age'])}. On a path that retires "
+                         f"after that age it starts on the retirement date, and no later than {access:%d %B %Y}; a "
+                         "transition-to-retirement pension while still working is not modelled.")
     # Loans are repaid fortnightly on paydays, so pay arrives first; with no salary, every fortnight from the start.
     first_repayment = start
     if employment is not None:
@@ -578,6 +599,42 @@ def build_inputs(plan: dict, *, market=None, returns=None):
         opening_year=opening, mortgage=mortgage, investment_property=investment_property, home=home,
         rent_paid_weekly=plan["person"]["weekly_rent"], rent_paid_growth=plan["assumptions"]["cpi_annual"])
     return path, scenario, years, notes
+
+
+def _pension(plan: dict, person: Person, start: date, years: dict):
+    """The plan's account-based pension for a person's retirement date, and the date super becomes accessible.
+
+    A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032), so it
+    starts on the later of the age asked for and the access date.
+    """
+    access = access_date(person.born, next(iter(years.values())), person.retirement_date)
+    if plan["pension"]["start_age"] <= 0:
+        return None, access
+    requested = max(start, birthday(plan["person"]["date_of_birth"], int(plan["pension"]["start_age"])))
+    return Pension(max(requested, access), None if plan["pension"]["transfer_all"] else plan["pension"]["amount"]), access
+
+
+def wealth_target(plan: dict) -> WealthTarget | None:
+    """The plan's wealth target for retirement (ADR 0063), or ``None`` when it retires at ``retirement_age`` only.
+
+    The amount is in today's dollars, so the target rises with the inflation assumption by exact days, as balances
+    are deflated for reporting (``real.stock_deflator``).
+    """
+    person = plan["person"]
+    if not person.get("retire_at_wealth"):
+        return None
+    earliest = person.get("earliest_retirement_age")
+    return WealthTarget(person["retire_at_wealth"], plan["assumptions"]["cpi_annual"],
+                        person.get("retire_at_wealth_measure", "total"),
+                        birthday(person["date_of_birth"], earliest) if earliest else None)
+
+
+def retiring_on(plan: dict, scenario: LedgerScenario, years: dict, day: date) -> LedgerScenario:
+    """``build_inputs``' scenario with the retirement date moved to ``day``: the pension's start follows the date
+    super becomes accessible, which depends on the retirement date."""
+    person = replace(scenario.person, retirement_date=day)
+    pension, _ = _pension(plan, person, horizon(plan)[0], years)
+    return replace(scenario, person=person, pension=pension)
 
 
 def opening_year(plan: dict, start: date, rules) -> OpeningYear | None:

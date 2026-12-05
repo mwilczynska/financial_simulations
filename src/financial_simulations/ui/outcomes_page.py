@@ -9,7 +9,8 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import BLUE, FLOW_COLOURS, INK, MAGENTA, TIER_COLOURS, YELLOW
 from financial_simulations.retirement.paths import OPTIONAL_SERIES
-from financial_simulations.retirement.outcomes import FULL_RATE_SHARE, TIERS, ending_percentiles, group_spending, tier_shares
+from financial_simulations.retirement.outcomes import (FULL_RATE_SHARE, TIERS, ending_percentiles, group_spending,
+                                                       retired_by_age, tier_shares)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts
@@ -82,8 +83,35 @@ def headline(run, d):
                   f"{compact(outcomes['Ending wealth'].median())}.")
     e.metric("Bad case: ending wealth", compact(float(outcomes["Ending wealth after tax owed"].quantile(0.05))),
              help="The 5th percentile: one path in twenty ended lower than this.")
+    if d.retirement is not None:
+        retirement_card(d.retirement)
     with st.expander(f"Your plan in brief: {STRATEGY_NAMES[run.rule]} spending", icon=":material/description:"):
         st.markdown(strategy_text(plan))
+
+
+def retirement_card(summary):
+    """When the paths retired, for a plan with a wealth target (ADR 0063)."""
+    measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
+    with card("retirement_age"):
+        chart_title("When you retire",
+                    f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, and no "
+                    f"later than age {summary['latest']}. Each path has its own date.")
+        a, b, c, e = st.columns(4)
+        a.metric("Median retirement age", f"{summary['median']:.1f}")
+        b.metric("One path in ten retired before", f"{summary['P10']:.1f}")
+        c.metric("One path in ten retired after", f"{summary['P90']:.1f}")
+        e.metric("Reached the target early", f"{summary['reached']:.0%}",
+                 help=f"The share of paths whose wealth reached the target before age {summary['latest']}. The others "
+                      f"retired at {summary['latest']} without reaching it.")
+        frame = retired_by_age(summary["ages"])
+        low = min(float(frame["Age"].iloc[0]), summary["latest"] - 1.0) - 0.25
+        frame = pd.concat([pd.DataFrame({"Age": [low], "Share retired": [0.0]}), frame], ignore_index=True)
+        chart = alt.Chart(frame).mark_line(interpolate="step-after", color=BLUE, strokeWidth=2).encode(
+            x=alt.X("Age:Q", scale=alt.Scale(domain=[low, summary["latest"] + 0.25], nice=False), title="Age"),
+            y=alt.Y("Share retired:Q", axis=alt.Axis(format=".0%"), scale=alt.Scale(domain=[0, 1]),
+                    title="Share of paths retired by this age"),
+            tooltip=[alt.Tooltip("Age:Q", format=".1f"), alt.Tooltip("Share retired:Q", format=".0%")])
+        draw(chart.properties(height=MEDIUM - 80))
 
 
 @st.fragment
@@ -514,6 +542,7 @@ def tables_tab(run):
             "Ending wealth percentile": st.column_config.NumberColumn(
                 "Percentile", format="%.0f",
                 help="Where this path's ending wealth ranks among calculated paths: 1 is near the worst, 99 near the best."),
+            "Retirement age": st.column_config.NumberColumn("Retirement age", format="%.1f"),
             **{field: money_column(field) for field in money},
             **{field: percent_column(field) for field in rates}})
         name = run.plan["plan"]["name"].lower().replace(" ", "-")

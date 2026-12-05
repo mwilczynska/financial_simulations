@@ -493,11 +493,39 @@ class _State:
 
 
 @dataclass(frozen=True)
+class WealthTarget:
+    """Retire on the day after wealth first closes at or above a target (ADR 0063).
+
+    ``amount`` is in dollars of the run's first day. On a later day the target is ``amount`` times
+    ``(1 + growth) ** (days since the first day / 365.25)``, so with ``growth`` set to the inflation assumption it
+    keeps its buying power. ``measure`` names the daily column compared with it: ``total`` or ``spendable``.
+    ``earliest`` is the first date retirement may fall on. The person's own ``retirement_date`` stays the latest
+    date: with a target it is when they retire if the target has not been reached.
+    """
+
+    amount: float
+    growth: float = 0.0
+    measure: str = "total"
+    earliest: date | None = None
+
+    def __post_init__(self):
+        _money(self.amount, "The wealth target", positive=True)
+        if self.measure not in ("total", "spendable"):
+            raise ValueError("A wealth target is measured on total or spendable wealth.")
+        if not -1 < self.growth < 1:
+            raise ValueError("The wealth target's yearly growth must be between -100% and 100%.")
+        if self.earliest is not None:
+            object.__setattr__(self, "earliest", as_date(self.earliest))
+
+
+@dataclass(frozen=True)
 class LedgerResult:
     daily: pd.DataFrame
     events: pd.DataFrame
     annual: list
     outstanding: dict
+    # The scenario's retirement date. With a wealth target it is the date the run arrived at.
+    retirement_date: date | None = None
 
 
 def _month_end(day):
@@ -529,20 +557,50 @@ def run_ledger(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict) 
     return _run(path, scenario, rules_by_year)
 
 
-def run_ledger_branches(path: MarketPath, scenarios, rules_by_year: dict) -> list:
+def run_ledger_branches(path: MarketPath, scenarios, rules_by_year: dict, *, target: WealthTarget | None = None,
+                        retiring=None) -> list:
     """Run scenarios that differ only in their spending rule, calculating the days before retirement once.
 
     A spending rule is first used on the retirement date, so until then every scenario's ledger is the same. The
     first scenario runs in full and its state at the start of the retirement date is kept; each other scenario
     continues from a copy of that state. Every result equals ``run_ledger`` for that scenario. Returns one entry per
     scenario, in order: its ``LedgerResult``, or the ``UnsupportedRule`` its run raised.
+
+    With ``target`` (ADR 0063) the first scenario runs until wealth closes at or above the target on a day in the
+    target's window. The retirement date is then the next day: ``retiring(day)`` must return the scenarios for that
+    retirement date, in the same order, and each continues from the state at the start of that day. Its result
+    equals ``run_ledger`` for the scenario ``retiring`` returned, because a ledger's days before retirement do not
+    depend on the date retirement falls on. When the target is not reached, the scenarios run as given.
     """
     scenarios = list(scenarios)
     first = scenarios[0]
-    if any(replace(scenario, spending_rule=first.spending_rule) != first for scenario in scenarios[1:]):
+
+    def alike(group):
+        return all(replace(scenario, spending_rule=group[0].spending_rule) == group[0] for scenario in group[1:])
+
+    if not alike(scenarios):
         raise ValueError("Branched scenarios may differ only in their spending rule.")
     kept, results = [], []
-    for number, scenario in enumerate(scenarios, start=1):
+    if target is not None:
+        if retiring is None:
+            raise ValueError("A wealth target needs the scenarios for the retirement date it arrives at.")
+        try:
+            outcome = _run(path, first, rules_by_year, snapshot_on=first.person.retirement_date, keep=kept, target=target)
+        except UnsupportedRule as exc:
+            if not kept:
+                return [exc for _ in scenarios]  # before any retirement date, so the same for every scenario
+            outcome = exc
+        if outcome is None:
+            # The target was reached: every scenario continues from the day after, its retirement date.
+            count, scenarios = len(scenarios), list(retiring(kept[0].day))
+            if (len(scenarios) != count or not alike(scenarios)
+                    or any(scenario.person.retirement_date != kept[0].day for scenario in scenarios)):
+                raise ValueError("The scenarios for a retirement date must retire on it and differ only in their "
+                                 "spending rule.")
+        else:
+            results.append(outcome)
+    for number in range(len(results) + 1, len(scenarios) + 1):
+        scenario = scenarios[number - 1]
         try:
             if kept:
                 results.append(_run(path, scenario, rules_by_year, resume=kept[0]))
@@ -603,13 +661,18 @@ IN_TRANSIT = ("pending_contributions", "tax_liabilities")
 
 
 def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, every_day: bool = False,
-         snapshot_on: date | None = None, keep: list | None = None, resume: _Snapshot | None = None) -> LedgerResult:
+         snapshot_on: date | None = None, keep: list | None = None, resume: _Snapshot | None = None,
+         target: WealthTarget | None = None) -> LedgerResult | None:
     """The daily ledger behind ``run_ledger``.
 
     ``every_day`` runs the full day's code on every calendar day, with no shorter path for quiet days; the result is
     the same (a test compares them). ``snapshot_on`` appends the state at the start of that day to ``keep`` when the
-    day falls after the first day of the run; ``resume`` continues from such a state.
+    day falls after the first day of the run; ``resume`` continues from such a state, which may come from a scenario
+    with a later retirement date. With ``target``, the run stops at the first close at or above the target in its
+    window: the state at the start of the next day is appended to ``keep`` and ``None`` is returned.
     """
+    if target is not None and (keep is None or resume is not None):
+        raise ValueError("A run to a wealth target keeps its state and starts from the first day.")
     if path.currency != "AUD":
         raise ValueError("The retirement ledger accounts in AUD; convert or supply an AUD market path.")
     assets, person = path.assets, scenario.person
@@ -1205,6 +1268,16 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
     pending_total = liabilities_total = 0
     outside_value = acc_value = pen_value = 0.0
     position = 0
+    # A wealth target (ADR 0063) is compared with each day's close from ``target_first`` to ``target_last``: the
+    # closes for which the next day is in the run, not before the earliest date allowed and before the scenario's own
+    # retirement date. ``retire_now`` is set at the close that reaches it.
+    target_first, target_last, thresholds, on_total, retire_now = count, -1, (), True, False
+    if target is not None:
+        target_first = 0 if target.earliest is None else max((target.earliest - start).days - 1, 0)
+        target_last = count - 2 if person.retirement_date is None else min((person.retirement_date - start).days - 2, count - 2)
+        if target_last >= target_first:
+            thresholds = (target.amount * (1 + target.growth) ** (np.arange(target_first, target_last + 1) / 365.25)).tolist()
+        on_total = target.measure == "total"
     snapshot_at = None
     if keep is not None and snapshot_on is not None and start < snapshot_on <= end:
         snapshot_at = (snapshot_on - start).days
@@ -1224,6 +1297,8 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
         pending_total, liabilities_total = parts["pending_total"], parts["liabilities_total"]
         outside_value, acc_value, pen_value = (parts[k] for k in ("outside_value", "acc_value", "pen_value"))
         position = resume.index
+        # The state may come from a scenario with a later retirement date: super access follows this scenario's.
+        columns["super_accessible"] = [d >= access for d in days]
     # The columns a quiet day writes; every other flow stays zero.
     quiet_columns = [columns[name] for name in (
         "cash", "outside_investments", "accumulation", "pension", "mortgage", "property_value", "property_loan",
@@ -1232,7 +1307,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
     while position < count:
         day = days[position]
         observation = observed[position]
-        if position == snapshot_at:
+        if position == snapshot_at or retire_now:
             keep.append(_Snapshot(position, day, _copy_parts({
                 "state": state, "super_cost": super_cost, "events": events, "annual": annual, "columns": columns,
                 "home": home, "prop_loan": prop_loan, "estate": estate, "house": house, "tenure": tenure,
@@ -1243,6 +1318,8 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                 "arrivals": arrivals, "waiting": waiting, "tax_from": tax_from, "pending_total": pending_total,
                 "liabilities_total": liabilities_total, "outside_value": outside_value, "acc_value": acc_value,
                 "pen_value": pen_value})))
+            if retire_now:
+                return None  # the wealth target was reached at yesterday's close: today is the retirement date
         if not busy[position] and day not in arrivals:
             # Perhaps a quiet day. Interest is worked out first, because cash above the buffer after it is invested.
             quiet_cash, credited = state.cash, 0.0
@@ -1281,6 +1358,9 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                         house["value"], home_in_wealth, total, spendable, market_pnl, credited, mortgage_interest,
                         property_interest, pending_total, liabilities_total)):
                     column[position] = value
+                if (target_first <= position <= target_last
+                        and (total if on_total else spendable) >= thresholds[position - target_first]):
+                    retire_now = True
                 position += 1
                 continue
         if rules is None or (day.month, day.day) == (7, 1):  # the rule set changes only on 1 July
@@ -1732,6 +1812,9 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                        or home.due > TOLERANCE or prop_loan.due > TOLERANCE)
         falling_due = [item["due"] for item in (*state.liabilities, *state.division_296)]
         tax_from = min(max((min(falling_due) - start).days, 0), count) if falling_due else count
+        if (target_first <= position <= target_last
+                and (total if on_total else spendable) >= thresholds[position - target_first]):
+            retire_now = True
         position += 1
     # One array per column: NumPy gives each list the dtype pandas inferred from a list of row dictionaries.
     daily = pd.DataFrame({name: np.array(values) for name, values in columns.items()},
@@ -1760,7 +1843,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                    "rental_loss_carried_forward": estate["carried"],
                    "capital_losses_carried_forward": losses_bf, "unused_concessional": unused,
                    "total_super_balance_30_june": tsb_prior}
-    return LedgerResult(daily, pd.DataFrame(events), annual, outstanding)
+    return LedgerResult(daily, pd.DataFrame(events), annual, outstanding, person.retirement_date)
 
 
 def _default_weights(weights, units, assets, name):

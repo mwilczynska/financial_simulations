@@ -100,6 +100,29 @@ def path_outcomes(paths: pd.DataFrame, annual: pd.DataFrame, full_rate) -> pd.Da
     return calculated
 
 
+def retirement_ages(plan: dict, paths: pd.DataFrame) -> dict | None:
+    """With a wealth target (ADR 0063): when the calculated paths retired; ``None`` for a plan without one.
+
+    ``ages`` are the paths' retirement ages in ascending order; ``reached`` is the share of paths whose target was
+    reached before the latest age (``latest``, the plan's retirement age).
+    """
+    if not plan["person"].get("retire_at_wealth") or "Retirement age" not in paths:
+        return None
+    ages = np.sort(paths.loc[paths["Status"] != "unsupported", "Retirement age"].dropna().to_numpy(dtype=float))
+    if not len(ages):
+        return None
+    latest = plan["person"]["retirement_age"]
+    return {"ages": ages, "median": float(np.median(ages)), "P10": float(np.quantile(ages, 0.1)),
+            "P90": float(np.quantile(ages, 0.9)), "reached": float((ages < latest).mean()), "latest": latest,
+            "target": plan["person"]["retire_at_wealth"],
+            "measure": plan["person"].get("retire_at_wealth_measure", "total")}
+
+
+def retired_by_age(ages) -> pd.DataFrame:
+    """The share of paths retired by each age at which a path retired, for a stepped line."""
+    return pd.DataFrame({"Age": ages, "Share retired": np.arange(1, len(ages) + 1) / len(ages)})
+
+
 def tier_shares(outcomes: pd.DataFrame) -> pd.Series:
     """The share of calculated paths in each tier, in ``TIERS`` order."""
     return outcomes["Outcome"].value_counts(normalize=True).reindex(list(TIERS), fill_value=0.0)

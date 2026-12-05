@@ -74,13 +74,32 @@ def inputs_you(plan):
             st.subheader("About you")
             person["date_of_birth"] = date_fields("Date of birth", date.fromisoformat(person["date_of_birth"]), "born", 1930, 2010)
             a, b = st.columns(2)
-            person["retirement_age"] = int(a.number_input("Planned retirement age", 18, 80, int(person["retirement_age"]), 1,
-                                                          key=key("retire"), help="Salary stops on this birthday."))
+            person["retirement_age"] = int(a.number_input(
+                "Planned retirement age", 18, 80, int(person["retirement_age"]), 1, key=key("retire"),
+                help="Salary stops on this birthday. With a wealth target below, this is the latest age you retire."))
             with b:
                 st.markdown("&nbsp;")
                 person["private_hospital_cover"] = st.checkbox(
                     "Private hospital cover", person["private_hospital_cover"], key=key("cover"),
                     help="Cover avoids the Medicare levy surcharge.")
+            # Retire once wealth reaches a target (ADR 0063): each market path then has its own retirement date.
+            a, b, c = st.columns([1.3, 1, 1])
+            person["retire_at_wealth"] = float(a.number_input(
+                "Retire once wealth reaches ($, 0 = off)", 0.0, 1e10, float(person.get("retire_at_wealth", 0.0)), 50000.0,
+                key=key("retire_at_wealth"),
+                help="In today's dollars. You retire the day after your wealth first closes at or above this amount, on "
+                     "each market path separately, and at the planned retirement age if it never does. 0 retires at "
+                     "the planned age on every path."))
+            measures = {"total": "Total wealth", "spendable": "Spendable wealth"}
+            person["retire_at_wealth_measure"] = b.selectbox(
+                "Measured on", list(measures), index=list(measures).index(person.get("retire_at_wealth_measure", "total")),
+                format_func=measures.get, key=key("retire_at_wealth_measure"), disabled=not person["retire_at_wealth"],
+                help="Total wealth is everything less loans, including an investment property's equity. Spendable "
+                     "wealth leaves the property and its loan out.")
+            person["earliest_retirement_age"] = int(c.number_input(
+                "Not before age (0 = any)", 0, 80, int(person.get("earliest_retirement_age", 0)), 1,
+                key=key("earliest_retirement_age"), disabled=not person["retire_at_wealth"],
+                help="The target cannot retire you before this birthday."))
         with card("work"):
             st.subheader("Work")
             employment["annual_salary"] = money("Gross annual salary (AUD, excluding super)", employment["annual_salary"], "salary",

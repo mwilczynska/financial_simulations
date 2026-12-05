@@ -497,6 +497,9 @@ and indices. A higher $y_a$ means more tax paid along the way and less deferred.
 
 - **Salary** in financial year $m$ after the start is $\text{salary}_0\,(1+g)^m$, with $g$ = [[wage]], paid in 26
   fortnights until the retirement date. Salary sacrifice grows with it.
+- **The retirement date** is the birthday of the planned retirement age. With a wealth target (Plan, You) it is
+  found on each path: the day after wealth in today's dollars first closes at or above the target, and that
+  birthday at the latest. Everything else follows from the date exactly as for a fixed one.
 - **Tax withheld** each payday is 1/26 of the income tax on a full year of that salary alone. The 30 June assessment
   settles the rest (investment income, capital gains, part years) on 31 October, as a payment or a refund.
 - **Super guarantee** is [[sg]] of pay up to the maximum contribution base.
@@ -914,7 +917,7 @@ look better than a fuller model would give; "cautious" the reverse. The directio
 | Assumption | In this plan | Effect on results |
 | --- | --- | --- |
 | One person, taxed and means-tested as single | | A couple's tax, super caps and Age Pension differ materially |
-| Work stops for good at the retirement age | | No part-time income, redundancy or early forced retirement |
+| Work stops for good at the retirement age, or when a wealth target is reached | | No part-time income, redundancy or early forced retirement; no return to work if wealth later falls below the target |
 | Spending follows the strategy exactly | [[strategy_names]] | No health or aged-care shocks, and no cutting back in a crisis under fixed spending |
 | Every path runs to one end date | Age [[age_end]] | "Ran out" covers only the years simulated; no weighting by survival |
 | The Age Pension is claimed on time and reassessed every fortnight on market values | | Real payments lag markets |

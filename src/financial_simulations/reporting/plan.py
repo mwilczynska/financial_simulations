@@ -14,7 +14,8 @@ import pandas as pd
 
 from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_COLOURS, NET_COLOUR, PORTFOLIO_COLOURS,
                                                      TIER_COLOURS)
-from financial_simulations.retirement.flows import account_flows, fold_taxes, household_flows, milestones
+from financial_simulations.retirement.flows import (account_flows, fold_taxes, household_flows, median_retirement,
+                                                    milestones)
 from financial_simulations.retirement.real import real_daily, real_events
 
 
@@ -146,7 +147,8 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         ax.yaxis.set_major_formatter(FuncFormatter(_money))
         ax.set_ylim(bottom=0)
         _years(ax, dates)
-        for _, mark in milestones(plan, dates.min().date(), dates.max().date()).iterrows():
+        for _, mark in milestones(plan, dates.min().date(), dates.max().date(),
+                                  median_retirement(plan, retirement_paths), typical=True).iterrows():
             ax.axvline(mark["Date"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Date"], ax.get_ylim()[1], " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         ax.xaxis.grid(True, alpha=0.22)
@@ -181,7 +183,8 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         ax.axhline(0, color="#5f6b73", linewidth=0.8)
         top, low = max(positive.max(), net.max(), added.max(), 1.0), min(negative.min(), net.min(), -1.0)
         ax.set_ylim(low - 0.08 * (top - low), top + 0.12 * (top - low))
-        for _, mark in milestones(plan, daily.index[0].date(), daily.index[-1].date()).iterrows():
+        for _, mark in milestones(plan, daily.index[0].date(), daily.index[-1].date(),
+                                  representative.retirement_date).iterrows():
             ax.axvline(mark["Position"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Position"], ax.get_ylim()[1], " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         ax.set_ylabel("Today's dollars per year (year ending 30 June)")
@@ -194,7 +197,42 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         fig.savefig(output / "retirement_flows.png")
 
 
-def write_path_markets_plot(output: Path, plan, growth, stats, path):
+def write_retirement_age_plot(output: Path, plan, retirement_paths) -> bool:
+    """With a wealth target (ADR 0063), write the share of paths retired by each age; say whether it was written.
+
+    The same figures as the app's *When you retire* card.
+    """
+    from financial_simulations.retirement.outcomes import retired_by_age, retirement_ages
+
+    summary = retirement_ages(plan, retirement_paths)
+    if summary is None:
+        return False
+    measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
+    earliest = plan["person"].get("earliest_retirement_age")
+    with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
+        fig, ax = _figure("When you retire",
+                          f"Retirement is the day after {measure} first reaches \\${summary['target']:,.0f} in today's "
+                          f"dollars, and no later than age {summary['latest']}"
+                          + (f"; not before age {earliest}" if earliest else "")
+                          + f"\n{len(summary['ages'])} paths: median age {summary['median']:.1f}, one in ten before "
+                          f"{summary['P10']:.1f} and one in ten after {summary['P90']:.1f}; {summary['reached']:.0%} reached "
+                          "the target before the latest age")
+        frame = retired_by_age(summary["ages"])
+        low = min(float(frame["Age"].iloc[0]), summary["latest"] - 1.0) - 0.25
+        ax.step([low, *frame["Age"]], [0.0, *frame["Share retired"]], where="post", color=BLUE, linewidth=1.8)
+        ax.axvline(summary["median"], color="#5f6b73", linestyle="--", linewidth=1)
+        ax.text(summary["median"], 1.02, f" Median {summary['median']:.1f}", fontsize=8, color="#3c474d", va="bottom")
+        ax.set_xlim(low, summary["latest"] + 0.25)
+        ax.set_ylim(0, 1.08)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
+        ax.set_xlabel("Age")
+        ax.set_ylabel("Share of paths retired by this age")
+        ax.xaxis.grid(True, alpha=0.22)
+        fig.savefig(Path(output) / "retirement_age.png")
+    return True
+
+
+def write_path_markets_plot(output: Path, plan, growth, stats, path, retire=None):
     """Write the representative path's markets: growth of $1 for each portfolio and ticker, with its statistics.
 
     The same lines and figures as the top panel and table of the app's single-path view (ADR 0049). ``growth`` and
@@ -224,7 +262,7 @@ def write_path_markets_plot(output: Path, plan, growth, stats, path):
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v:,.0f}" if v >= 1 else f"${v:g}"))
         ax.set_ylabel("Growth of $1, today's dollars (log scale)")
         _years(ax, list(real.index))
-        for _, mark in milestones(plan, real.index[0].date(), real.index[-1].date()).iterrows():
+        for _, mark in milestones(plan, real.index[0].date(), real.index[-1].date(), retire).iterrows():
             ax.axvline(mark["Date"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Date"], ax.get_ylim()[1], " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         ax.xaxis.grid(True, alpha=0.22)
@@ -266,7 +304,8 @@ def write_outcome_plot(output: Path, plan, retirement_paths, retirement_annual):
         ax.set_ylabel("Share of paths")
         ax.set_title("State of every path in each year ending 30 June (ran out holds from the first shortfall)",
                      fontsize=10, loc="left", color="#19353a")
-        for _, mark in milestones(plan, date_of(years[0]), date_of(years[-1])).iterrows():
+        for _, mark in milestones(plan, date_of(years[0]), date_of(years[-1]),
+                                  median_retirement(plan, retirement_paths), typical=True).iterrows():
             ax.axvline(mark["Position"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Position"], 1.0, " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         ax.set_facecolor("#f9f9f7")
@@ -322,7 +361,8 @@ def write_comparison_plots(output: Path, plan, strategies: dict):
         ax.set_ylim(bottom=0)
         dates = pd.to_datetime(lines["Date"])
         _years(ax, dates)
-        for _, mark in milestones(plan, dates.min().date(), dates.max().date()).iterrows():
+        typical = median_retirement(plan, next(iter(strategies.values())).retirement_paths)
+        for _, mark in milestones(plan, dates.min().date(), dates.max().date(), typical, typical=True).iterrows():
             ax.axvline(mark["Date"], color="#5f6b73", linestyle="--", linewidth=1)
             ax.text(mark["Date"], ax.get_ylim()[1], " " + mark["Event"], fontsize=8, color="#3c474d", va="top")
         fig.subplots_adjust(bottom=0.2)

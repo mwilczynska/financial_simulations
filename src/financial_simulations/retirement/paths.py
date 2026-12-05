@@ -17,9 +17,10 @@ import pandas as pd
 
 from financial_simulations.retirement.flows import account_flows, year_spans, yearly_flows
 from financial_simulations.retirement.ledger import LedgerResult, run_ledger_branches
-from financial_simulations.retirement.plan import build_inputs
+from financial_simulations.retirement.plan import build_inputs, retiring_on, wealth_target
 from financial_simulations.retirement.real import flow_deflator, real_daily, real_events, stock_deflator, year_deflator
 from financial_simulations.rules.au.parameters import UnsupportedRule
+from financial_simulations.rules.au.superannuation import exact_age
 
 
 # Total wealth is net of the loans and includes an investment property (the ledger's ``total``); spendable wealth
@@ -245,23 +246,49 @@ def strategy_ledgers(plans, market, returns) -> list:
     calculate on this draw.
     """
     built = [build_inputs(plan, market=market, returns=returns) for plan in plans]
-    results = run_ledger_branches(built[0][0], [scenario for _, scenario, _, _ in built], built[0][2])
+    scenarios, years = [scenario for _, scenario, _, _ in built], built[0][2]
+    # With a wealth target (ADR 0063) the retirement date is found on this draw, and every strategy retires on it.
+    target = wealth_target(plans[0])
+    retiring = None if target is None else (
+        lambda day: [retiring_on(plan, scenario, years, day) for plan, scenario in zip(plans, scenarios)])
+    results = run_ledger_branches(built[0][0], scenarios, years, target=target, retiring=retiring)
     return [(plan["spending"]["rule"], result) for plan, result in zip(plans, results)]
+
+
+def plan_ledger(plan, market, returns) -> LedgerResult:
+    """One strategy plan's daily ledger on one market draw, with the plan's wealth target applied if it has one."""
+    (_, result), = strategy_ledgers([plan], market, returns)
+    if isinstance(result, UnsupportedRule):
+        raise result
+    return result
+
+
+def retirement_columns(result: LedgerResult, born, retire: date) -> dict:
+    """A path's retirement date and the age it falls at, for its outcome row.
+
+    ``retire`` is the plan's date (never before the first day). A result carries its scenario's date; a wealth
+    target can bring it forward on some paths (ADR 0063).
+    """
+    when = retire if result.retirement_date is None else max(result.daily.index[0].date(), result.retirement_date)
+    return {"Retirement date": when.isoformat(), "Retirement age": exact_age(born, when)}
 
 
 def _run_chunk(plans, market, indices, paths, retire, cpi):
     """Worker: run every strategy's ledger on several shared draws and keep only their summaries.
 
     ``plans`` are one plan per compared strategy (``strategy_plan``); each path's draw is used by all of them, so the
-    strategies are compared on identical markets. Returns ``(rule, summary)`` pairs.
+    strategies are compared on identical markets. Returns ``(rule, summary)`` pairs. ``retire`` is the plan's
+    retirement date; a path whose wealth target was reached earlier is summarised from its own date.
     """
-    out = []
+    out, born = [], plans[0]["person"]["date_of_birth"]
     for path, rows in zip(paths, indices):
         for rule, result in strategy_ledgers(plans, market, market.path.returns[rows]):
             if isinstance(result, UnsupportedRule):
                 out.append((rule, ({"Path": path, "Status": "unsupported", "Reason": str(result)}, None, [])))
             else:
-                out.append((rule, _summarise(path, result, retire, cpi)))
+                when = retirement_columns(result, born, retire)
+                outcome, monthly, rows_ = _summarise(path, result, date.fromisoformat(when["Retirement date"]), cpi)
+                out.append((rule, ({**outcome, **when}, monthly, rows_)))
     return out
 
 

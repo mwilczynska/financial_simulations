@@ -14,6 +14,7 @@ uses the union of every path's columns, and each path reads back with only its o
 """
 
 from dataclasses import asdict
+from datetime import date
 import json
 from pathlib import Path
 
@@ -64,7 +65,8 @@ def ledger_parts(path: int, result: LedgerResult) -> tuple[pa.Table, pa.Table, d
     record = {"annual": _plain(result.annual), "outstanding": _plain(result.outstanding),
               "daily_index": result.daily.index.name, "daily_index_dtype": str(result.daily.index.dtype),
               "daily_columns": list(result.daily.columns),
-              "events_columns": list(result.events.columns)}
+              "events_columns": list(result.events.columns),
+              "retirement_date": None if result.retirement_date is None else result.retirement_date.isoformat()}
     return (pa.Table.from_pandas(daily, preserve_index=False), pa.Table.from_pandas(events, preserve_index=False),
             record)
 
@@ -140,7 +142,9 @@ class LedgerStore:
         daily[index] = daily[index].astype(record["daily_index_dtype"])
         daily = daily.set_index(index)
         events = self._frame(EVENTS, record["events_row_group"], record["events_columns"])
-        return LedgerResult(daily, events, _restore(record["annual"]), _restore(record["outstanding"]))
+        retired = record.get("retirement_date")  # absent from ledgers stored before ADR 0063
+        return LedgerResult(daily, events, _restore(record["annual"]), _restore(record["outstanding"]),
+                            None if retired is None else date.fromisoformat(retired))
 
 
 def _store_chunk(plans, market, indices, paths, scratch):

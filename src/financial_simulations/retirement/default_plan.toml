@@ -14,6 +14,13 @@ private_hospital_cover = true
 # Age Pension assets test: the home is exempt. other_assets: cars, contents and other assessable assets (AUD).
 homeowner = true
 other_assets = 0.0
+# Retire once wealth reaches this many of today's dollars (0 = off): the day after it first closes at or above the
+# amount, found on each market path separately. retirement_age is then the latest age. The measure is "total" wealth
+# (everything less loans) or "spendable" (without an investment property and its loan). earliest_retirement_age
+# (0 = any) stops the target retiring you before that birthday.
+retire_at_wealth = 0.0
+retire_at_wealth_measure = "total"
+earliest_retirement_age = 0
 
 [employment]
 annual_salary = 160000.0

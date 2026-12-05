@@ -9,12 +9,13 @@ import pandas as pd
 
 from financial_simulations.data.plan_markets import plan_markets
 from financial_simulations.reporting.ledger import write_ledger_report
-from financial_simulations.reporting.plan import (write_comparison_plots, write_outcome_plot, write_path_markets_plot,
-                                                  write_portfolio_plots, write_retirement_plots)
+from financial_simulations.reporting.plan import (write_comparison_plots, write_outcome_plot,
+                                                  write_path_markets_plot, write_portfolio_plots,
+                                                  write_retirement_age_plot, write_retirement_plots)
 from financial_simulations.retirement.path_markets import path_markets
 from financial_simulations.retirement.analysis import QUANTILES, analyse_portfolios, target_observations
-from financial_simulations.retirement.ledger import LedgerResult, run_ledger
-from financial_simulations.retirement.paths import SERIES, run_ledgers, worker_count
+from financial_simulations.retirement.ledger import LedgerResult
+from financial_simulations.retirement.paths import SERIES, plan_ledger, run_ledgers, worker_count
 from financial_simulations.retirement.plan import build_inputs, normalize_plan, plan_to_toml, slug, strategy_plan
 from financial_simulations.runner import code_manifest
 from financial_simulations.rules.au.parameters import UnsupportedRule
@@ -57,14 +58,13 @@ class PlanRun:
 # files sit in the plan folder (ADR 0045).
 STRATEGY_FILES = ("daily.csv", "events.csv", "annual.json", "ledger.png", "retirement_paths.csv", "retirement_bands.csv",
                   "retirement_annual.csv", "retirement_range.png", "retirement_flows.png", "retirement_outcomes.png",
-                  "retirement_markets.png")
+                  "retirement_markets.png", "retirement_age.png")
 COMPARISON_FILES = ("comparison_summary.csv", "comparison_wealth.png", "comparison_spending.png")
 
 
 def ledger_for_path(plan: dict, market, portfolios, path: int) -> LedgerResult:
     """Re-run the full daily tax ledger for one shared market draw (``plan`` names one strategy)."""
-    inputs, scenario, years, _ = build_inputs(plan, market=market, returns=portfolios.returns_for(market, path))
-    return run_ledger(inputs, scenario, years)
+    return plan_ledger(plan, market, portfolios.returns_for(market, path))
 
 
 def _bands(dates, frame_rows, name) -> pd.DataFrame:
@@ -127,8 +127,10 @@ def _write_strategy(run: PlanRun, folder: Path, manifest: dict) -> None:
         frame.to_csv(folder / f"{name}.csv", index=False, lineterminator="\n")
     write_retirement_plots(folder, run.plan, run.retirement_paths, run.retirement_bands, run.result)
     write_outcome_plot(folder, run.plan, run.retirement_paths, run.retirement_annual)
+    if not write_retirement_age_plot(folder, run.plan, run.retirement_paths):
+        (folder / "retirement_age.png").unlink(missing_ok=True)  # left by an earlier run with a wealth target
     write_path_markets_plot(folder, run.plan, *path_markets(run.plan, run.market, run.portfolios, run.representative_path),
-                            run.representative_path)
+                            run.representative_path, run.result.retirement_date)
 
 
 def run_plan(plan: dict, output_root: str | Path | None = DEFAULT_ROOT, *, market=None, progress=None,

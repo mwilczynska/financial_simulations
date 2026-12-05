@@ -17,7 +17,7 @@ from financial_simulations.retirement.real import real_daily, real_events, year_
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts
-from financial_simulations.ui.results import derived, header, kept_tabs
+from financial_simulations.ui.results import derived, header, kept_tabs, path_marks
 from financial_simulations.ui.state import (affected, compact, fit, key, money_column, ordinal, percent_column, plural,
                                             result_key, share, sticky, sticky_choice)
 from financial_simulations.ui.theme import SHORT, card, chart_title, draw, draw_specification, explain, specification
@@ -354,7 +354,8 @@ def path_story(run, d, path, result, daily):
         slot, states = story_controls(list(growth.columns), items)
         with slot:
             story_chart((id(run), path), states, lambda: charts.path_story(
-                real_growth(growth, cpi), kinds, colours, daily, household, additions, d.marks, states))
+                real_growth(growth, cpi), kinds, colours, daily, household, additions, path_marks(run, d, result),
+                states))
         explain(combined_note(run, stats) +
                 "**Markets (top).** Each line is $1 invested on the first day, in today's dollars, on a log scale: a "
                 "steady slope is steady growth, and a crash is the same drop wherever it happens. The thick line is "
@@ -487,7 +488,7 @@ def path_view(run, d, path, ranks):
             path_story(run, d, path, result, daily)
     if tabs[1].open:
         with tabs[1]:
-            path_moves(run, d, result, daily, d.marks)
+            path_moves(run, d, result, daily, path_marks(run, d, result))
     if tabs[2].open:
         with tabs[2]:
             yearly_table(run, d, result, start)

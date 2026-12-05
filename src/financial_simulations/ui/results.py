@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import streamlit as st
 
-from financial_simulations.retirement.flows import fold_tax_columns, milestones
-from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes, state_shares,
-                                                       yearly_states)
+from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones
+from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes,
+                                                       retirement_ages, state_shares, yearly_states)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.superannuation import access_date, age_on, birthday
@@ -30,9 +30,19 @@ def derived(run):
             groups=path_groups(outcomes), annual=annual, born=born,
             start=daily.index[0].date(), end=daily.index[-1].date(), end_age=age_on(born, daily.index[-1].date()),
             start_wealth=float(daily["total"].iloc[0]),
-            marks=milestones(run.plan, daily.index[0].date(), daily.index[-1].date()),
+            # With a wealth target the retirement date differs by path: the marker is the paths' median (ADR 0063).
+            marks=milestones(run.plan, daily.index[0].date(), daily.index[-1].date(),
+                             median_retirement(run.plan, run.retirement_paths), typical=True),
+            retirement=retirement_ages(run.plan, run.retirement_paths),
             pension_from=birthday(born.isoformat(), load_ruleset("2026-27")["age_pension_age"]))
     return cache[id(run)]
+
+
+def path_marks(run, d, result):
+    """The life-event markers for one path: its own retirement date when a wealth target set it (ADR 0063)."""
+    if d.retirement is None or result.retirement_date is None:
+        return d.marks
+    return milestones(run.plan, d.start, d.end, result.retirement_date)
 
 
 def no_results(title):
@@ -89,7 +99,15 @@ def strategy_text(plan):
     if rule != "fixed" and spending["maximum"]:
         bounds.append(f"never above \\${spending['maximum']:,.0f}")
     pension = int(plan["pension"]["start_age"])
-    return (f"You retire on {retire:%d %B %Y} (age {person['retirement_age']}). Retirement spending starts at {start}. {how}"
+    when = f"You retire on {retire:%d %B %Y} (age {person['retirement_age']})."
+    if person.get("retire_at_wealth"):
+        measure = "total wealth" if person.get("retire_at_wealth_measure", "total") == "total" else "spendable wealth"
+        when = (f"You retire the day after your {measure} first reaches **\\${person['retire_at_wealth']:,.0f}** in "
+                "today's dollars"
+                + (f", not before age {person['earliest_retirement_age']}" if person.get("earliest_retirement_age") else "")
+                + f", and on {retire:%d %B %Y} (age {person['retirement_age']}) at the latest. Each market path has its "
+                "own retirement date; the dates below are for retiring at the latest age.")
+    return (f"{when} Retirement spending starts at {start}. {how}"
             + (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")
             + f"\n\n**Where it comes from:** cash first, then your outside investments (selling the holdings with the "
             f"smallest taxable gain first, with capital gains tax), then super from {access:%d %B %Y}"

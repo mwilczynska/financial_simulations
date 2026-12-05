@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from financial_simulations.rules.au.parameters import load_ruleset
-from financial_simulations.rules.au.superannuation import access_date, birthday
+from financial_simulations.rules.au.superannuation import access_date, birthday, exact_age
 
 
 HOUSEHOLD = (("salary", "Take-home salary", 1), ("employer_contributions", "Super contributions", 1),
@@ -183,11 +183,30 @@ def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
     return frame.groupby(["FY ending", "Account", "Flow"], as_index=False)["AUD"].sum()
 
 
-def milestones(plan, start, end):
-    """Retirement, super access and pension start as dated markers, with their financial-year positions."""
+def median_retirement(plan, retirement_paths) -> date | None:
+    """With a wealth target (ADR 0063), the middle retirement date of the paths (one path's own date); else None."""
+    if not plan["person"].get("retire_at_wealth") or "Retirement date" not in retirement_paths:
+        return None
+    days = sorted(date.fromisoformat(day).toordinal() for day in retirement_paths["Retirement date"].dropna())
+    return date.fromordinal(days[(len(days) - 1) // 2]) if days else None
+
+
+def milestones(plan, start, end, retire=None, typical=False):
+    """Retirement, super access and pension start as dated markers, with their financial-year positions.
+
+    ``retire`` is the retirement date to mark when a wealth target sets it path by path (ADR 0063): one path's own
+    date, or with ``typical`` the paths' median. Without it the plan's retirement age is marked, which is the latest
+    age when the plan has a target.
+    """
     born = plan["person"]["date_of_birth"]
-    retire = birthday(born, plan["person"]["retirement_age"])
-    events = {retire: [f"Retire at {plan['person']['retirement_age']}"]}
+    planned, age = birthday(born, plan["person"]["retirement_age"]), plan["person"]["retirement_age"]
+    targeted = bool(plan["person"].get("retire_at_wealth"))
+    if retire is None:
+        retire, label = planned, f"Retire {'by' if targeted else 'at'} {age}"
+    else:
+        label = (f"Retire at {age}" if retire == planned else f"Retire at {exact_age(born, retire):.1f}") + (
+            " (median)" if typical and targeted else "")
+    events = {retire: [label]}
     events.setdefault(access_date(born, load_ruleset("2026-27"), retire), []).append("Super accessible")
     if plan["pension"]["start_age"]:
         events.setdefault(max(start, birthday(born, int(plan["pension"]["start_age"]))), []).append("Pension starts")

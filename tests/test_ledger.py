@@ -809,3 +809,58 @@ def test_the_path_summary_takes_the_sums_and_month_ends_the_frame_gave():
     assert [row["Wealth at 1 July"] for row in rows] == [float(daily["total"].iloc[0])] + [
         float(daily["total"].loc[f"{year}-06-30"]) for year in (2027, 2028)]
     assert [row["Full retired year"] for row in rows] == [False, False, True]
+
+
+def _first_close_at(daily, target, start_row=0):
+    """The first row from ``start_row`` whose close is at or above the target, by the ledger's own arithmetic."""
+    rows = np.arange(len(daily))
+    reached = daily[target.measure].to_numpy() >= target.amount * (1 + target.growth) ** (rows / 365.25)
+    return int(np.flatnonzero(reached & (rows >= start_row))[0])
+
+
+def test_a_wealth_target_retires_the_day_after_wealth_first_reaches_it():
+    """ADR 0063: the run with a target equals the ordinary ledger for the retirement date the target arrives at."""
+    from dataclasses import replace
+    from datetime import date, timedelta
+
+    from financial_simulations.retirement.ledger import SpendingRule, WealthTarget, run_ledger_branches
+
+    path, scenario, years = _busy_three_years()
+    # The fixture's pension starts in October 2027, which a later retirement date would put before super access.
+    scenario = replace(scenario, person=replace(scenario.person, retirement_date="2028-12-01"), pension=None)
+    plain = run_ledger(path, scenario, years)
+    assert plain.retirement_date == date(2028, 12, 1)
+    start = plain.daily.index[0].date()
+    retiring = lambda day: [replace(s, person=replace(s.person, retirement_date=day)) for s in scenarios]
+
+    for measure in ("total", "spendable"):
+        real = plain.daily[measure].to_numpy() / 1.025 ** (np.arange(len(plain.daily)) / 365.25)
+        target = WealthTarget(float(real[100:500].max()) * 0.9999, 0.025, measure)
+        row = _first_close_at(plain.daily, target)
+        assert 30 < row < 500
+        scenarios = [scenario, replace(scenario, spending_rule=SpendingRule("percent", start_rate=0.05))]
+        results = run_ledger_branches(path, scenarios, years, target=target, retiring=retiring)
+        for result, own in zip(results, retiring(start + timedelta(days=row + 1))):
+            assert result.retirement_date == start + timedelta(days=row + 1)
+            _assert_same_ledger(result, run_ledger(path, own, years))
+        # The days before are those of the later retirement date, so the target was not reached on any of them.
+        pd.testing.assert_frame_equal(results[0].daily.iloc[:row + 1].drop(columns="super_accessible"),
+                                      plain.daily.iloc[:row + 1].drop(columns="super_accessible"), check_exact=True)
+        assert not results[0].events.loc[results[0].events["date"] > start + timedelta(days=row), "event"].eq("salary").any()
+
+    # Not before the earliest date: the first close at or above the target from the day before it.
+    earliest = start + timedelta(days=row + 40)
+    later = _first_close_at(plain.daily, target, row + 39)
+    scenarios = [scenario]
+    (result,) = run_ledger_branches(path, scenarios, years, retiring=retiring,
+                                    target=WealthTarget(target.amount, 0.025, measure, earliest))
+    assert result.retirement_date == start + timedelta(days=later + 1) >= earliest
+
+    # A target never reached leaves the scenario's own date and its ordinary ledger.
+    (result,) = run_ledger_branches(path, scenarios, years, retiring=retiring, target=WealthTarget(1e9, 0.025))
+    assert result.retirement_date == date(2028, 12, 1)
+    _assert_same_ledger(result, plain)
+    with pytest.raises(ValueError):
+        run_ledger_branches(path, scenarios, years, target=target)
+    with pytest.raises(ValueError):
+        run_ledger_branches(path, scenarios, years, target=target, retiring=lambda day: scenarios)

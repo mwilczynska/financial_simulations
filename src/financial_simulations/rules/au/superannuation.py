@@ -53,6 +53,13 @@ def preservation_age(born, rules: RuleSet) -> int:
     raise ValueError("Preservation age table does not cover this birth date.")
 
 
+def exact_age(born, day) -> float:
+    """Age in years on ``day`` with its fraction: ``age_on`` plus the share of the year to the next birthday."""
+    years = age_on(born, day)
+    last, coming = birthday(born, years), birthday(born, years + 1)
+    return years + (as_date(day) - last).days / (coming - last).days
+
+
 def access_date(born, rules: RuleSet, retired_on=None) -> date:
     """First day preserved benefits are unrestricted for a taxed accumulation member.
 
