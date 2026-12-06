@@ -6,8 +6,9 @@ import pytest
 
 from financial_simulations.reporting.palette import FLOW_COLOURS, STREAMLIT_THEME, TIER_COLOURS
 from financial_simulations.retirement.flows import HOME_FLOWS, HOUSEHOLD, PROPERTY_FLOWS, TAXES, fold_tax_columns, fold_taxes
-from financial_simulations.retirement.outcomes import (FULL_RATE_SHARE, TIERS, full_age_pension_by_year, group_spending,
-                                                       path_groups, path_outcomes, state_shares, tier_shares, yearly_states)
+from financial_simulations.retirement.outcomes import (FULL_RATE_SHARE, TIERS, band_width, full_age_pension_by_year,
+                                                       group_spending, path_groups, path_outcomes, retirement_bands,
+                                                       retirement_kinds, state_shares, tier_shares, yearly_states)
 from financial_simulations.retirement.plan import default_plan
 from financial_simulations.rules.au.age_pension import maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
@@ -72,6 +73,26 @@ def test_group_spending_covers_everyone_each_tier_and_the_ending_wealth_groups()
     assert table.loc["Ran out", "Median"] == pytest.approx(48.75) and table.loc["Ran out", "Share"] == 0.4
     assert table.loc["Ran out", "Kind"] == "Outcome" and table.loc["Worst 10%", "Kind"] == "Ending wealth"
     assert table.loc["Ran out", "P10"] <= table.loc["Ran out", "Median"] <= table.loc["Ran out", "P90"]
+
+
+def test_retirement_bands_split_the_birthdays_at_each_end_from_the_target_reached_between():
+    """ADR 0069: the histogram's bands start on their lower edge; the earliest and latest ages are their own kinds."""
+    ages = [55.0, 55.0, 55.4, 56.0, 57.9, 65.0, 65.0, 65.0]
+    summary = {"ages": ages, "earliest": 55, "latest": 65}
+    kinds = retirement_kinds(summary)
+    assert kinds == ["At the target on turning 55", "Reached the target", "Short of the target at 65"]
+    bands = retirement_bands(summary, 1.0)
+    assert bands[["From", "To", "How", "Paths"]].values.tolist() == [
+        [55.0, 56.0, kinds[0], 2], [55.0, 56.0, kinds[1], 1], [56.0, 57.0, kinds[1], 1], [57.0, 58.0, kinds[1], 1],
+        [65.0, 66.0, kinds[2], 3]]
+    assert bands["Share"].sum() == pytest.approx(1.0) and bands["Share"].iloc[-1] == pytest.approx(3 / 8)
+    assert retirement_bands(summary, 0.5)["From"].tolist() == [55.0, 55.0, 56.0, 57.5, 65.0]
+    # Without an earliest age no path is on its birthday by rule: two kinds.
+    plain = retirement_bands({"ages": [50.2, 55.0, 60.0], "earliest": 0, "latest": 60}, 1.0)
+    assert plain["How"].tolist() == ["Reached the target", "Reached the target", "Short of the target at 60"]
+    # About the square root of the paths in bars, between 8 and 40, over the ages from the first to the latest.
+    assert band_width([55.0, 65.0] * 50) == 1.0 and band_width([55.0, 65.0] * 500) == 0.5
+    assert band_width([55.0, 65.0] * 1000) == 0.25 and band_width([40.0, 70.0] * 5) == 2.0
 
 
 def test_full_age_pension_is_26_fortnights_of_the_projected_rate_in_todays_dollars():

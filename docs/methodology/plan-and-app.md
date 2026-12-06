@@ -131,7 +131,32 @@ fraction of the year to the next). With a target, `retirement_ages` gives the me
 percentiles and the share of paths that reached the target before the latest age (with `earliest`, `latest` and
 the rule); the Outcomes page shows them in
 a *When you retire* card with the share of paths retired by each age, and `retirement_age.png` shows the same
-figures. Life-event markers use the paths' median retirement date on charts across paths ("Retire at 57.8
+figures.
+
+The card has two views of the same ages, picked by *Cumulative* and *Distribution*
+([ADR 0069](../decisions/0069-retirement-age-distribution-view.md)); the view picked is kept for every result.
+*Cumulative* is the stepped line above: the empirical distribution function of the calculated paths' retirement
+ages, F(a) = (paths retired at or before age a) / n. *Distribution* is a histogram from `retirement_bands`: the share
+of the n paths whose age falls in each band [k·w, (k+1)·w), so the bars add up to 1. The band width w is the
+narrowest of a quarter, half, one or two years that gives at most √n bars, kept between 8 and 40, over the ages from
+the first retirement to the latest age (`band_width`): 100 paths over ten years of age give one-year bands, 1,000
+paths half years. A histogram is used rather than a smoothed density because the rule puts whole lumps of paths on
+two exact ages, which a smooth curve would spread into ages no path retired at:
+
+- with an earliest age (*Not before age* under `either`, the planned age under `both`), every path at or above the
+  target at the close before that birthday retires on it (`retirement_kinds`: *At the target on turning 55*), drawn
+  in dark blue at the bottom of the first bar;
+- every path that has not reached the target retires on the latest birthday (*Short of the target at 65*), drawn
+  as a grey bar of its own that starts at that age. As for *Reached the target early*, a path retiring exactly on
+  the latest birthday counts as short of the target.
+
+The other paths, *Reached the target*, are blue. Kinds no path fell into are left out of the key. A band's hover
+box gives each kind's paths and share and the band's total. `retirement_age.png` draws the two views one above the
+other on the same ages, with the same bands and colours (`RETIREMENT_COLOURS`). The bars of a histogram depend on
+the band width and its edges, so a shape seen at one width can move at another; the cumulative line has no such
+choice and is the better view for reading a percentile.
+
+Life-event markers use the paths' median retirement date on charts across paths ("Retire at 57.8
 (median)"), a path's own date on its charts, and "Retire by" the latest age on the portfolio-only charts.
 A path's full retired years, wealth at retirement and starting spending are measured from its own date.
 

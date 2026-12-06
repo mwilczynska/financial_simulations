@@ -8,12 +8,12 @@ matplotlib.use("Agg")
 
 import matplotlib.dates as mdates
 from matplotlib.figure import Figure
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullFormatter
 import numpy as np
 import pandas as pd
 
 from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_COLOURS, NET_COLOUR, PORTFOLIO_COLOURS,
-                                                     TIER_COLOURS)
+                                                     RETIREMENT_COLOURS, TIER_COLOURS)
 from financial_simulations.retirement.flows import (account_flows, fold_taxes, household_flows, median_retirement,
                                                     milestones)
 from financial_simulations.retirement.real import real_daily, real_events
@@ -198,36 +198,63 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
 
 
 def write_retirement_age_plot(output: Path, plan, retirement_paths) -> bool:
-    """With a wealth target (ADR 0063), write the share of paths retired by each age; say whether it was written.
+    """With a wealth target (ADR 0063), write when the paths retired; say whether it was written.
 
-    The same figures as the app's *When you retire* card.
+    The two views of the app's *When you retire* card, one above the other on the same ages (ADR 0069): the share of
+    paths retired by each age, and the share retiring in each band of age, stacked by how they retired.
     """
-    from financial_simulations.retirement.outcomes import retired_by_age, retirement_ages
+    from financial_simulations.retirement.outcomes import (BAND_NAMES, band_width, retired_by_age, retirement_ages,
+                                                           retirement_bands, retirement_kinds)
 
     summary = retirement_ages(plan, retirement_paths)
     if summary is None:
         return False
     measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
-    earliest = summary["earliest"]
+    earliest, latest = summary["earliest"], summary["latest"]
+    width = band_width(summary["ages"])
+    bands = retirement_bands(summary, width)
+    kinds = retirement_kinds(summary)
     with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
         fig, ax = _figure("When you retire",
                           f"Retirement is the day after {measure} first reaches \\${summary['target']:,.0f} in today's "
                           "dollars, " + (f"not before age {earliest} and " if earliest else "")
-                          + f"no later than age {summary['latest']}"
+                          + f"no later than age {latest}"
                           + f"\n{len(summary['ages'])} paths: median age {summary['median']:.1f}, one in ten by "
                           f"{summary['P10']:.1f} and one in ten after {summary['P90']:.1f}; {summary['reached']:.0%} reached "
-                          "the target before the latest age")
+                          "the target before the latest age", height=8.5)
+        fig.subplots_adjust(top=0.79, bottom=0.08, hspace=0.32)
+        ax.remove()
+        top, bottom = fig.subplots(2, 1, sharex=True)
+        for axes in (top, bottom):
+            axes.set_facecolor("#fafaf7")
+            axes.spines[["top", "right"]].set_visible(False)
+            axes.grid(axis="y", alpha=0.22)
+            axes.xaxis.grid(True, alpha=0.22)
+            axes.set_axisbelow(True)
+            axes.yaxis.set_major_locator(MaxNLocator(6, steps=[1, 2, 5, 10]))  # whole percents
+            axes.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
         frame = retired_by_age(summary["ages"])
-        low = min(float(frame["Age"].iloc[0]), summary["latest"] - 1.0) - 0.25
-        ax.step([low, *frame["Age"]], [0.0, *frame["Share retired"]], where="post", color=BLUE, linewidth=1.8)
-        ax.axvline(summary["median"], color="#5f6b73", linestyle="--", linewidth=1)
-        ax.text(summary["median"], 1.02, f" Median {summary['median']:.1f}", fontsize=8, color="#3c474d", va="bottom")
-        ax.set_xlim(low, summary["latest"] + 0.25)
-        ax.set_ylim(0, 1.08)
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
-        ax.set_xlabel("Age")
-        ax.set_ylabel("Share of paths retired by this age")
-        ax.xaxis.grid(True, alpha=0.22)
+        low = min(float(frame["Age"].iloc[0]), float(bands["From"].min()), latest - 1.0) - 0.25
+        top.step([low, *frame["Age"]], [0.0, *frame["Share retired"]], where="post", color=BLUE, linewidth=1.8)
+        top.axvline(summary["median"], color="#5f6b73", linestyle="--", linewidth=1)
+        top.text(summary["median"], 1.02, f" Median {summary['median']:.1f}", fontsize=8, color="#3c474d", va="bottom")
+        top.set_ylim(0, 1.08)
+        top.set_ylabel("Share of paths retired by this age")
+        top.set_title("Cumulative", loc="left", fontsize=10, color="#19353a")
+        base = pd.Series(0.0, index=sorted(set(bands["From"])))
+        for kind, colour in zip(kinds, RETIREMENT_COLOURS[-len(kinds):]):
+            if not (bands["How"] == kind).any():
+                continue  # no path retired this way: no key entry for it
+            part = bands.loc[bands["How"] == kind].set_index("From")["Share"].reindex(base.index, fill_value=0.0)
+            bottom.bar(base.index, part, width=width, bottom=base, align="edge", color=colour, edgecolor="#fafaf7",
+                       linewidth=0.8, label=kind)
+            base = base + part
+        bottom.set_ylim(0, float(base.max()) * 1.15)
+        bottom.set_xlim(low, latest + width + 0.25)
+        bottom.set_xlabel("Age at retirement")
+        bottom.set_ylabel(f"Share retiring in each {BAND_NAMES[width]} of age")
+        bottom.set_title("Distribution", loc="left", fontsize=10, color="#19353a")
+        bottom.legend(frameon=False, fontsize=8, loc="upper right")
         fig.savefig(Path(output) / "retirement_age.png")
     return True
 

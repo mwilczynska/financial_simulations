@@ -57,6 +57,11 @@ def portfolio_line_colours(count):
 # colour marks only the paths that need attention; the other three darken with severity.
 TIER_COLOURS = {"Self-funded": NEUTRAL, "Part Age Pension": YELLOW, "Full Age Pension": "#de4f1f", "Ran out": "#9b1c3c"}
 
+# How a path came to retire with a wealth target (``retirement.outcomes.retirement_kinds``, ADR 0069), in that order:
+# at the target on turning the earliest age, reaching it later, or short of it at the latest age. The first two are
+# both the target reached, so they are two steps of one blue told apart by lightness; short of it is neutral grey.
+RETIREMENT_COLOURS = ("#104281", BLUE, NEUTRAL)
+
 # Streamlit theme options. ``.streamlit/config.toml`` repeats them for ``streamlit run``; a test keeps the two equal.
 STREAMLIT_THEME = {
     "base": "light",

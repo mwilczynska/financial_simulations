@@ -5,7 +5,8 @@ Date: 2026-12-05.
 Status: accepted; implemented and tested. The user asked for it on 5 December 2026; the conventions below are
 engineering judgement and can be changed. Extended by [ADR 0066](0066-retire-at-the-target-and-the-planned-age.md)
 (6 December 2026): the rule below is now the default, `either`, beside a `both` rule in which the planned age is the
-earliest age and `latest_retirement_age` the latest.
+earliest age and `latest_retirement_age` the latest. The *When you retire* card and plot gained a distribution
+view in [ADR 0069](0069-retirement-age-distribution-view.md).
 
 ## Context
 

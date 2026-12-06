@@ -127,6 +127,53 @@ def retired_by_age(ages) -> pd.DataFrame:
     return pd.DataFrame({"Age": ages, "Share retired": np.arange(1, len(ages) + 1) / len(ages)})
 
 
+BAND_WIDTHS = (0.25, 0.5, 1.0, 2.0)  # years of age in one bar of the retirement-age histogram (ADR 0069)
+BAND_NAMES = {0.25: "quarter year", 0.5: "half year", 1.0: "year", 2.0: "two years"}
+
+
+def band_width(ages) -> float:
+    """The narrowest of ``BAND_WIDTHS`` that keeps the histogram to about the square root of the paths in bars.
+
+    Between 8 and 40 bars over the ages from the first retirement to the latest age: 100 paths over ten years of
+    age give one-year bands, 1,000 give half years.
+    """
+    ages = np.asarray(ages, dtype=float)
+    span = max(float(ages.max() - ages.min()), 1.0)
+    bars = min(max(np.sqrt(len(ages)), 8.0), 40.0)
+    return next((w for w in BAND_WIDTHS if span / w <= bars), BAND_WIDTHS[-1])
+
+
+def retirement_kinds(summary: dict) -> list:
+    """How a path came to retire, in drawing order: on turning the earliest age, on reaching the target, or at the
+    latest age short of it. The first only for a window with an earliest age (``retirement_ages``)."""
+    return ([f"At the target on turning {summary['earliest']}"] if summary["earliest"] else []) + [
+        "Reached the target", f"Short of the target at {summary['latest']}"]
+
+
+def retirement_bands(summary: dict, width: float | None = None) -> pd.DataFrame:
+    """The share of paths retiring in each band of age, split by how they retired, for a histogram (ADR 0069).
+
+    Bands are ``width`` years wide (``band_width`` when not given), start on multiples of it and include their
+    lower edge, so a path retiring on a birthday counts in the band that starts there. A path retiring exactly at
+    the earliest age was at the target at the close before that birthday; one retiring exactly at the latest age
+    did not reach it before (the card's *Reached the target early* counts the others). Each row is one band and
+    kind with at least one path: ``From``, ``To``, ``How``, ``Paths`` and ``Share`` of all the paths.
+    """
+    ages = np.asarray(summary["ages"], dtype=float)
+    width = width or band_width(ages)
+    earliest, latest = summary["earliest"], summary["latest"]
+    kinds = retirement_kinds(summary)
+    how = np.where(ages >= latest, kinds[-1], np.where((ages <= earliest) & bool(earliest), kinds[0], kinds[-2]))
+    start = np.floor(ages / width + 1e-9) * width  # a birthday on a band's edge falls in the band it starts
+    frame = pd.DataFrame({"From": start, "How": how}).groupby(["From", "How"]).size().rename("Paths").reset_index()
+    frame["How"] = pd.Categorical(frame["How"], kinds, ordered=True)
+    frame = frame.sort_values(["From", "How"], ignore_index=True)
+    frame["How"] = frame["How"].astype(str)
+    frame.insert(1, "To", frame["From"] + width)
+    frame["Share"] = frame["Paths"] / len(ages)
+    return frame
+
+
 def tier_shares(outcomes: pd.DataFrame) -> pd.Series:
     """The share of calculated paths in each tier, in ``TIERS`` order."""
     return outcomes["Outcome"].value_counts(normalize=True).reindex(list(TIERS), fill_value=0.0)

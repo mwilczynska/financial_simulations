@@ -7,10 +7,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import BLUE, FLOW_COLOURS, INK, MAGENTA, TIER_COLOURS, YELLOW
+from financial_simulations.reporting.palette import (BLUE, FLOW_COLOURS, INK, MAGENTA, RETIREMENT_COLOURS, SURFACE,
+                                                     TIER_COLOURS, YELLOW)
 from financial_simulations.retirement.paths import OPTIONAL_SERIES
-from financial_simulations.retirement.outcomes import (FULL_RATE_SHARE, TIERS, ending_percentiles, group_spending,
-                                                       retired_by_age, tier_shares)
+from financial_simulations.retirement.outcomes import (BAND_NAMES, FULL_RATE_SHARE, TIERS, band_width,
+                                                       ending_percentiles, group_spending, retired_by_age,
+                                                       retirement_bands, retirement_kinds, tier_shares)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts
@@ -118,22 +120,80 @@ def retirement_chart(summary):
     return chart.properties(height=MEDIUM - 80)
 
 
+def age_band_text(row, kinds):
+    """A band's ages for its hover box: the one age of a path that retired on a birthday, else the band."""
+    if row["How"] == kinds[-1]:
+        return f"{row['From']:g}"
+    if len(kinds) == 3 and row["How"] == kinds[0]:
+        return f"{row['From']:g} (on the birthday)"
+    return f"{row['From']:g} to under {row['To']:g}"
+
+
+def retirement_distribution_chart(summary):
+    """The share of paths retiring in each band of age, stacked by how they retired (ADR 0069)."""
+    width = band_width(summary["ages"])
+    kinds = retirement_kinds(summary)
+    frame = retirement_bands(summary, width)
+    frame["Ages"] = frame.apply(age_band_text, axis=1, kinds=kinds)
+    # Stacked here: with a range of ages for x, Vega-Lite takes the bars as horizontal and would not stack them.
+    frame["Top"] = frame.groupby("From")["Share"].cumsum()  # rows are in drawing order within each band
+    frame["Bottom"] = frame["Top"] - frame["Share"]
+    frame["Band"] = frame.groupby("From")["Share"].transform("sum")
+    colours, present = dict(zip(kinds, RETIREMENT_COLOURS[-len(kinds):])), set(frame["How"])  # a key only for those drawn
+    chart = alt.Chart(frame).mark_bar(stroke=SURFACE, strokeWidth=1).encode(
+        x=alt.X("From:Q", scale=alt.Scale(domain=[float(frame["From"].min()), summary["latest"] + width], nice=False),
+                title="Age at retirement"),
+        x2="To:Q",
+        y=alt.Y("Top:Q", axis=alt.Axis(format=".0%"), title=f"Share retiring in each {BAND_NAMES[width]} of age"),
+        y2="Bottom:Q",
+        color=alt.Color("How:N", scale=alt.Scale(domain=[k for k in kinds if k in present],
+                                                 range=[c for k, c in colours.items() if k in present]),
+                        legend=alt.Legend(title=None, orient="top")),
+        tooltip=[alt.Tooltip("Ages:N", title="Age"), alt.Tooltip("How:N", title="Retired"), alt.Tooltip("Paths:Q"),
+                 alt.Tooltip("Share:Q", title="Share of paths", format=".1%"),
+                 alt.Tooltip("Band:Q", title="All paths in this band", format=".1%")])
+    return chart.properties(height=MEDIUM - 80)
+
+
+RETIREMENT_VIEWS = ("Cumulative", "Distribution")
+
+
+@st.fragment
 def retirement_card(run, summary):
-    """When the paths retired, for a plan with a wealth target (ADR 0063)."""
+    """When the paths retired, for a plan with a wealth target (ADR 0063): the share retired by each age, or the
+    share retiring in each band of age (ADR 0069). A fragment, so switching the view redraws only this card."""
     measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
+    earliest, latest = summary["earliest"], summary["latest"]
     with card("retirement_age"):
-        chart_title("When you retire",
-                    f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, "
-                    + (f"not before age {summary['earliest']} and " if summary["earliest"] else "")
-                    + f"no later than age {summary['latest']}. Each path has its own date.")
+        left, right = st.columns([4, 1.5], vertical_alignment="center")
+        with left:
+            chart_title("When you retire",
+                        f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, "
+                        + (f"not before age {earliest} and " if earliest else "")
+                        + f"no later than age {latest}. Each path has its own date.")
+        with right:
+            view = st.segmented_control("View", RETIREMENT_VIEWS, required=True, label_visibility="collapsed",
+                                        key=sticky_choice("retirement_view", RETIREMENT_VIEWS))
         a, b, c, e = st.columns(4)
         a.metric("Median retirement age", f"{summary['median']:.1f}")
         b.metric("One path in ten retired by", f"{summary['P10']:.1f}")
         c.metric("One path in ten retired after", f"{summary['P90']:.1f}")
         e.metric("Reached the target early", f"{summary['reached']:.0%}",
-                 help=f"The share of paths whose wealth reached the target before age {summary['latest']}. The others "
-                      f"retired at {summary['latest']} without reaching it.")
-        draw_once(("retirement_ages", id(run)), lambda: retirement_chart(summary))
+                 help=f"The share of paths whose wealth reached the target before age {latest}. The others "
+                      f"retired at {latest} without reaching it.")
+        if view == RETIREMENT_VIEWS[1]:
+            draw_once(("retirement_bands", id(run)), lambda: retirement_distribution_chart(summary))
+        else:
+            draw_once(("retirement_ages", id(run)), lambda: retirement_chart(summary))
+        explain("**Cumulative** is the share of paths that had retired by each age: it climbs from 0% to 100%, and "
+                "the age where it crosses 50% is the median. **Distribution** is the share of paths that retired in "
+                "each band of age, so the bars add up to 100%; the band is wider when there are fewer paths, so that "
+                "each bar holds enough of them to show a shape. "
+                + (f"Paths already at the target on turning {earliest} all retire on that birthday, so they stack up "
+                   f"at {earliest} as one step in the line and the dark part of the first bar. " if earliest else "")
+                + f"Paths that never reach the target retire on turning {latest}, so they are the last step in the line "
+                  "and the grey bar. Between the two, each path retires the day after its own wealth first reaches "
+                  "the target, so those ages spread with the markets.")
 
 
 @st.fragment

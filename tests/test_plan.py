@@ -875,6 +875,13 @@ def test_app_compares_portfolios_strategies_and_a_wealth_target(tmp_path, monkey
     labels = [metric.label for metric in app.metric]
     assert "Median retirement age" in labels and "Reached the target early" in labels
     assert len(app.get("vega_lite_chart")) == 3
+    # The card's second view: the share retiring in each band of age (ADR 0069), in the same place.
+    first = app.get("vega_lite_chart")[0].proto.spec
+    app.session_state["retirement_view__0"] = "Distribution"
+    app.run()
+    assert not app.exception and len(app.get("vega_lite_chart")) == 3
+    shown = app.get("vega_lite_chart")[0].proto.spec
+    assert shown != first and "Reached the target" in shown and "Share retiring in each" in shown
     # The caption names the result shown, then points to the notes on the run at the foot of the page (ADR 0067).
     assert any("Portfolio: Current. Strategy: Fixed." in c.value for c in app.caption)
     assert any(c.value.endswith("at the foot of the page.") for c in app.caption)
