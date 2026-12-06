@@ -52,6 +52,7 @@ def test_short_period_annualisation_overflow_does_not_lose_valid_results():
     assert json.loads(json.dumps(stats, allow_nan=False))["final_value"] == 1100
 
 
+@pytest.mark.pictures  # the one test that draws real pixels and checks they are not blank
 def test_cli_produces_portable_inspectable_artifacts(tmp_path, capsys):
     data = tmp_path / "data"
     data.mkdir()

@@ -1064,6 +1064,10 @@ and a 35-year horizon; `tests/test_saved_runs.py` covers saved results
 (ADR 0050). Executed checks are recorded in
 [planner validation](../validation/plan-portfolios.md). The local browser
 Investments and Results views and 10- and 35-year PNGs were inspected.
+Under test, report pictures are written as blank PNGs of their size, and the
+first picture of each file name is laid out in full, so its labels and ticks
+are formatted; only tests marked `pictures` draw pixels (ADR 0068). The PNGs'
+content is checked by eye when the plots change.
 
 These are conditional resamples of historical, reconstructed or downloaded sources,
 not forecasts. Full-sample CAGR is descriptive. Bootstrap blocks preserve

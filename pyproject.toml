@@ -30,3 +30,4 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra"
+markers = ["pictures: draw report pictures in full; other tests write a blank PNG of each picture's size"]

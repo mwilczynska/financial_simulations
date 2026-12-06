@@ -124,12 +124,13 @@ def test_portfolios_keep_shared_daily_draws_but_reflect_distinct_weights(process
 
 @pytest.fixture(scope="module")
 def quick_run(processed_fixture):
-    """One three-path run without report files, with the progress messages it sent."""
+    """One three-path run without report files, with the progress messages it sent. It runs its ledgers in two
+    worker processes, the way every full-size run does, so that path is tested once."""
     plan = quick_plan()
     plan["market"]["retirement_paths"] = 3
     seen = []
     run = run_plan(plan, None, market=load_plan_markets(plan["assets"], processed_fixture, currency="AUD"),
-                   progress=lambda fraction, message: seen.append((fraction, message)))
+                   progress=lambda fraction, message: seen.append((fraction, message)), workers=2)
     return run, seen
 
 
@@ -395,36 +396,6 @@ def test_compared_strategies_share_one_start_and_old_single_rules_still_load(pro
     assert normalize_plan(old)["spending"]["compare"] == ["vanguard"]
 
 
-def test_every_compared_strategy_runs_on_the_same_draws_and_writes_its_own_folder(tmp_path, processed_fixture):
-    plan = default_plan()
-    plan["spending"].update(compare=["fixed", "percent"], retirement="percent")
-    plan["market"].update(paths=16, retirement_paths=2)
-    market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
-    run = run_plan(plan, tmp_path, market=market)
-    assert list(run.strategies) == ["fixed", "percent"] and run.strategies["fixed"] is run
-    for rule, strategy in run.strategies.items():
-        assert strategy.rule == rule and strategy.portfolios is run.portfolios and len(strategy.retirement_paths) == 2
-    # Paired draws: spending is the same until retirement, so every strategy reaches it with the same wealth.
-    reached = {rule: s.retirement_paths.set_index("Path")["Wealth at retirement"] for rule, s in run.strategies.items()}
-    assert (reached["percent"] == reached["fixed"]).all()
-    assert not run.strategies["fixed"].retirement_paths["Spending paid"].equals(
-        run.strategies["percent"].retirement_paths["Spending paid"])
-    folder = run.folder
-    for rule in run.strategies:
-        assert (folder / "strategies" / rule / "retirement_paths.csv").exists()
-        assert (folder / "strategies" / rule / "retirement_range.png").exists()
-    assert (folder / "portfolio_future.png").exists() and not (folder / "daily.csv").exists()
-    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["spending_strategies"]["percent"]["folder"] == "strategies/percent"
-    for name in ("comparison_summary.csv", "comparison_wealth.png", "comparison_spending.png"):
-        assert (folder / name).exists()
-    summary = pd.read_csv(folder / "comparison_summary.csv")
-    assert list(summary.columns) == ["Measure", "Kind", "Fixed", "% of wealth"]
-    # The same starting spending for every strategy, by construction.
-    start = summary.loc[summary["Measure"] == "Starting retirement spending (median)"].iloc[0]
-    assert start["Fixed"] == pytest.approx(start["% of wealth"])
-
-
 def test_spending_rises_with_cpi_and_old_nominal_growth_becomes_a_real_change():
     from financial_simulations.retirement.plan import spending_growth
 
@@ -582,59 +553,6 @@ def test_worker_count_honours_requests_and_limits_the_automatic_count(monkeypatc
     assert paths.worker_count(1000) == (28, None)
 
 
-@pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
-                    reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
-def test_app_compares_ticked_strategies_and_ignores_a_stale_cores_choice(tmp_path, monkeypatch, processed_fixture):
-    pytest.importorskip("streamlit")
-    from streamlit.testing.v1 import AppTest
-
-    monkeypatch.setenv("FINANCIAL_DATASETS_PROCESSED", str(processed_fixture))
-    monkeypatch.chdir(tmp_path)
-    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
-                            default_timeout=120)
-    # A label left over from an earlier rerun once reached the worker count as text and crashed the page.
-    app.session_state["calculation_cores"] = "Automatic (24 on this computer)"
-    app.run()
-    assert not app.exception
-    app.checkbox(key="compare_vanguard__0").check().run()
-    assert not app.exception
-    assert app.session_state.plan["spending"]["compare"] == ["fixed", "vanguard"]
-    assert app.session_state.plan["spending"]["retirement"] == "percent"
-    assert any("about 2 times as long" in c.value for c in app.caption)
-    app.number_input(key="paths__0").set_value(16)
-    app.number_input(key="retirement_paths__0").set_value(3).run()
-    app.button(key="run_sidebar").click().run()
-    assert not app.exception and not app.error
-    assert app.session_state.result.strategies["vanguard"].rule == "vanguard"
-    # One strategy is drawn at a time (ADR 0046): the first, until another is picked (ADR 0047).
-    app.session_state["page"] = "Paths"
-    app.run()
-    keys = {box.key for box in app.selectbox}
-    assert "ledger_path_fixed__0" in keys and "ledger_path_vanguard__0" not in keys
-    picker = app.selectbox(key="ledger_path_fixed__0")
-    picker.set_value(picker.options[2]).run()
-    app.session_state["strategy_pick__0"] = "vanguard"
-    app.run()
-    assert not app.exception
-    assert app.selectbox(key="ledger_path_vanguard__0").value.startswith("Group: all paths")
-    app.session_state["strategy_pick__0"] = "fixed"
-    app.run()
-    assert app.selectbox(key="ledger_path_fixed__0").value == picker.options[2]  # each strategy keeps its choice
-    assert not any("Session State API" in w.value for w in app.warning)
-    app.session_state["page"] = "Compare"
-    app.run()
-    assert not app.exception
-    assert app.selectbox(key="compare_flow__0").value == "Spending"
-    app.selectbox(key="compare_flow__0").set_value("Income tax").run()
-    app.toggle(key="compare_p10__0").set_value(True).run()
-    assert not app.exception
-    app.session_state["page"] = "Plan"
-    app.run()
-    for rule in ("fixed", "vanguard"):
-        app.checkbox(key=f"compare_{rule}__0").uncheck().run()
-    assert not app.exception and any(e.value == "Tick at least one strategy." for e in app.error)
-
-
 def test_strategy_comparison_measures_follow_their_definitions():
     from types import SimpleNamespace
     from financial_simulations.retirement.strategy_results import (comparison_table, retired_spending, wealth_lines,
@@ -722,38 +640,38 @@ def test_a_wealth_target_sets_each_paths_retirement_date(tmp_path, processed_fix
     for rule in run.strategies:
         assert (run.folder / "strategies" / rule / "retirement_age.png").exists()
 
-    # Each path's ledger is the ordinary ledger for the retirement date its target arrived at.
+    # A path's ledger is the ordinary ledger for the retirement date its target arrived at. The ledger's own tests
+    # check branching in depth; one path checks the plan's part, the moved date and the pension's start.
     plans = [strategy_plan(plan, rule) for rule in plan["spending"]["compare"]]
-    start, born = date(2026, 7, 1), plan["person"]["date_of_birth"]
-    for path in range(2):
-        returns = run.portfolios.returns_for(market, path)
-        for (rule, result), one in zip(strategy_ledgers(plans, market, returns), plans):
-            assert result.retirement_date.isoformat() == dates[rule].loc[path]
-            inputs, scenario, years, _ = build_inputs(one, market=market, returns=returns)
-            moved = retiring_on(one, scenario, years, result.retirement_date)
-            assert moved.person.retirement_date == result.retirement_date
-            assert moved.pension.commence == max(birthday(born, 60), access_date(born, years["2026-27"],
-                                                                                 result.retirement_date))
-            own = run_ledger(inputs, moved, years)
-            pd.testing.assert_frame_equal(result.daily, own.daily, check_exact=True)
-            pd.testing.assert_frame_equal(result.events, own.events, check_exact=True)
-            assert result.annual == own.annual and result.outstanding == own.outstanding
-            # Wealth in today's dollars reached the target at the close before the retirement date, and not earlier
-            # on a day from the one before the earliest date.
-            row = (result.retirement_date - start).days - 1
-            real = result.daily["total"].to_numpy() / 1.025 ** (np.arange(len(result.daily)) / 365.25)
-            first = (target.earliest - start).days - 1
-            assert real[row] >= 1_250_000 * (1 - 1e-12) and (real[first:row] < 1_250_000).all()
+    start, born, path = date(2026, 7, 1), plan["person"]["date_of_birth"], 0
+    returns = run.portfolios.returns_for(market, path)
+    for (rule, result), one in zip(strategy_ledgers(plans, market, returns), plans):
+        assert result.retirement_date.isoformat() == dates[rule].loc[path]
+        inputs, scenario, years, _ = build_inputs(one, market=market, returns=returns)
+        moved = retiring_on(one, scenario, years, result.retirement_date)
+        assert moved.person.retirement_date == result.retirement_date
+        assert moved.pension.commence == max(birthday(born, 60), access_date(born, years["2026-27"],
+                                                                             result.retirement_date))
+        own = run_ledger(inputs, moved, years)
+        pd.testing.assert_frame_equal(result.daily, own.daily, check_exact=True)
+        pd.testing.assert_frame_equal(result.events, own.events, check_exact=True)
+        assert result.annual == own.annual and result.outstanding == own.outstanding
+        # Wealth in today's dollars reached the target at the close before the retirement date, and not earlier on
+        # a day from the one before the earliest date.
+        row = (result.retirement_date - start).days - 1
+        real = result.daily["total"].to_numpy() / 1.025 ** (np.arange(len(result.daily)) / 365.25)
+        first = (target.earliest - start).days - 1
+        assert real[row] >= 1_250_000 * (1 - 1e-12) and (real[first:row] < 1_250_000).all()
 
 
-def test_a_wealth_target_and_the_planned_age_must_both_be_reached(tmp_path, processed_fixture):
+def test_a_wealth_target_and_the_planned_age_must_both_be_reached(processed_fixture):
     """ADR 0066: under the "both" rule the planned retirement age is the earliest age and the target decides after it;
-    a path still short of the target retires at latest_retirement_age."""
+    a path still short of the target retires at latest_retirement_age. Branching at the date and writing the files
+    are the same code as for the "either" rule, tested above."""
     from financial_simulations.retirement.flows import milestones
-    from financial_simulations.retirement.ledger import run_ledger
     from financial_simulations.retirement.outcomes import retirement_ages
     from financial_simulations.retirement.paths import strategy_ledgers
-    from financial_simulations.retirement.plan import retirement_window, retiring_on, strategy_plan, wealth_target
+    from financial_simulations.retirement.plan import retirement_window, strategy_plan, wealth_target
 
     plan = default_plan()  # born 15 September 1972; starts 1 July 2026 with 1,115,000 dollars
     assert plan["person"]["retire_at_wealth_rule"] == "either" and retirement_window(plan) == (0, 55)
@@ -773,7 +691,7 @@ def test_a_wealth_target_and_the_planned_age_must_both_be_reached(tmp_path, proc
     assert retirement_window(normalize_plan({**plan, "person": {**plan["person"], "retire_at_wealth": 0.0}})) == (0, 56)
 
     market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
-    run = run_plan(plan, tmp_path, market=market)
+    run = run_plan(plan, None, market=market)
     assert any("not before age 56 and no later than age 62" in note for note in run.notes)
     dates = run.retirement_paths.set_index("Path")["Retirement date"]
     assert dates.between("2028-09-15", "2034-09-15").all()  # from the planned age to the latest age
@@ -782,20 +700,16 @@ def test_a_wealth_target_and_the_planned_age_must_both_be_reached(tmp_path, proc
     assert (summary["ages"] >= 56).all()
     end = date(2036, 6, 30)
     assert milestones(plan, date(2026, 7, 1), end)["Event"].str.contains("Retire by 62").any()
-    assert (run.folder / "retirement_age.png").exists()
 
-    # Each path's ledger is the ordinary ledger for its date; wealth was below the target at every close from the
-    # one before the planned birthday to the one before the date, unless the date is the planned birthday itself.
+    # Wealth was below the target at every close from the one before the planned birthday to the one before the
+    # date, unless the date is the planned birthday itself; and at or above it on the close before an earlier date.
     one = strategy_plan(plan, plan["spending"]["compare"][0])
     start = date(2026, 7, 1)
     for path in range(3):
         returns = run.portfolios.returns_for(market, path)
         ((_, result),) = strategy_ledgers([one], market, returns)
         assert result.retirement_date.isoformat() == dates.loc[path]
-        inputs, scenario, years, _ = build_inputs(one, market=market, returns=returns)
-        assert scenario.person.retirement_date == date(2034, 9, 15)  # the latest age
-        own = run_ledger(inputs, retiring_on(one, scenario, years, result.retirement_date), years)
-        pd.testing.assert_frame_equal(result.daily, own.daily, check_exact=True)
+        assert build_inputs(one, market=market, returns=returns)[1].person.retirement_date == date(2034, 9, 15)  # latest
         row = (result.retirement_date - start).days - 1
         real = result.daily["total"].to_numpy() / 1.025 ** (np.arange(len(result.daily)) / 365.25)
         first = (target.earliest - start).days - 1
@@ -804,47 +718,9 @@ def test_a_wealth_target_and_the_planned_age_must_both_be_reached(tmp_path, proc
             assert real[row] >= 1_250_000 * (1 - 1e-12)
 
 
-@pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
-                    reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
-def test_app_shows_when_the_paths_retire_for_a_wealth_target(tmp_path, monkeypatch, processed_fixture):
-    pytest.importorskip("streamlit")
-    from streamlit.testing.v1 import AppTest
-
-    monkeypatch.setenv("FINANCIAL_DATASETS_PROCESSED", str(processed_fixture))
-    monkeypatch.setenv("FINANCIAL_SIMULATIONS_WORKERS", "1")
-    monkeypatch.chdir(tmp_path)
-    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
-                            default_timeout=120)
-    app.run()
-    assert app.selectbox(key="retire_at_wealth_measure__0").disabled  # no target yet
-    assert app.selectbox(key="retire_at_wealth_rule__0").disabled
-    app.number_input(key="retire__0").set_value(60)
-    app.number_input(key="retire_at_wealth__0").set_value(1_250_000.0).run()
-    # Under "both" (ADR 0066) the age box beside the rule asks for the latest age instead of the earliest.
-    app.selectbox(key="retire_at_wealth_rule__0").set_value("both").run()
-    keys = {box.key for box in app.number_input}
-    assert "latest_retirement_age__0" in keys and "earliest_retirement_age__0" not in keys
-    assert app.session_state.plan["person"]["latest_retirement_age"] == 70
-    app.selectbox(key="retire_at_wealth_rule__0").set_value("either").run()
-    assert "earliest_retirement_age__0" in {box.key for box in app.number_input}
-    app.number_input(key="paths__0").set_value(16)
-    app.number_input(key="retirement_paths__0").set_value(3).run()
-    app.button(key="run_sidebar").click().run()
-    assert not app.exception and not app.error
-    assert app.session_state.plan["person"]["retire_at_wealth"] == 1_250_000.0
-    paths = app.session_state.result.retirement_paths
-    assert paths["Retirement age"].between(53.7, 59.9).all()  # every path reached the target before 60
-    labels = [metric.label for metric in app.metric]
-    assert "Median retirement age" in labels and "Reached the target early" in labels
-    assert len(app.get("vega_lite_chart")) == 3  # the share retired by each age, above the two wealth charts
-    assert (tmp_path / "output" / "plans" / "example-early-retirement" / "retirement_age.png").exists()
-    app.session_state["page"] = "Paths"
-    app.run()
-    assert not app.exception
-
-
 def test_compared_portfolios_run_on_the_same_draws_and_write_their_own_folders(tmp_path, processed_fixture):
-    """ADR 0064: each compared portfolio is the plan with its weights, run on the plan's own market draws."""
+    """ADR 0064: each compared portfolio is the plan with its weights, run on the plan's own market draws; and
+    ADR 0044: each compared strategy runs on the same draws as the others and writes its own folder."""
     from financial_simulations.retirement.plan import portfolio_names, portfolio_plan
     from financial_simulations.retirement.strategy_results import portfolio_colours
 
@@ -872,16 +748,28 @@ def test_compared_portfolios_run_on_the_same_draws_and_write_their_own_folders(t
         with pytest.raises(PlanError, match=problem):
             normalize_plan({**plan, "portfolios": entries})
 
+    # The super-only portfolio's plan is checked above; the run compares the outside-only one with the plan's own.
+    plan = normalize_plan({**plan, "portfolios": plan["portfolios"][:1]})
     market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
     messages = []
     run = run_plan(plan, tmp_path, market=market, progress=lambda fraction, message: messages.append((fraction, message)))
     assert [f for f, _ in messages] == sorted(f for f, _ in messages) and messages[-1][0] == 0.95
     assert any(m.startswith("Global shares: Daily tax ledgers") for _, m in messages)
-    assert list(run.variants) == ["Leveraged", "Global shares", "Gold in super"] and run.variants["Leveraged"] is run
+    assert list(run.variants) == ["Leveraged", "Global shares"] and run.variants["Leveraged"] is run
     assert run.portfolio == "Leveraged" and list(portfolio_colours(run.variants).values())[0] == "#3b82f6"
     for name, each in run.variants.items():
         assert each.portfolio == name and each.variants is run.variants and list(each.strategies) == ["fixed", "percent"]
         assert (each.portfolios.indices == run.portfolios.indices).all() and each.market is run.market
+    assert run.strategies["fixed"] is run
+    for rule, strategy in run.strategies.items():
+        assert strategy.rule == rule and strategy.portfolios is run.portfolios and len(strategy.retirement_paths) == 2
+    # Paired draws: spending is the same until retirement, so every strategy retires on the same date with the same
+    # wealth, and they part only after it.
+    reached = {rule: s.retirement_paths.set_index("Path")[["Retirement date", "Wealth at retirement"]]
+               for rule, s in run.strategies.items()}
+    pd.testing.assert_frame_equal(reached["percent"], reached["fixed"])
+    assert not run.strategies["fixed"].retirement_paths["Spending paid"].equals(
+        run.strategies["percent"].retirement_paths["Spending paid"])
     # A compared portfolio's results are those of the plan entered with that portfolio and run on its own.
     alone = normalize_plan({**plan, "portfolios": [], "outside": {**plan["outside"], "weights": {"GLSTOCK": 1.0}}})
     single = run_plan(alone, None, market=market)
@@ -894,38 +782,41 @@ def test_compared_portfolios_run_on_the_same_draws_and_write_their_own_folders(t
 
     folder = run.folder
     other = folder / "portfolios" / "global-shares"
-    assert run.variants["Global shares"].folder == other and run.variants["Gold in super"].folder.name == "gold-in-super"
+    assert run.variants["Global shares"].folder == other
     for own in (folder, other):
         assert (own / "portfolio_future.png").exists() and (own / "comparison_wealth.png").exists()
-        assert (own / "strategies" / "percent" / "retirement_range.png").exists()
+        for rule in ("fixed", "percent"):
+            assert (own / "strategies" / rule / "retirement_range.png").exists()
+            assert (own / "strategies" / rule / "retirement_paths.csv").exists()
     assert (folder / "asset_summary.csv").exists() and not (other / "asset_summary.csv").exists()
+    assert not (folder / "daily.csv").exists() and (folder / "comparison_spending.png").exists()
+    summary = pd.read_csv(folder / "comparison_summary.csv")
+    assert list(summary.columns) == ["Measure", "Kind", "Fixed", "% of wealth"]
+    # The same starting spending for every strategy, by construction.
+    start = summary.loc[summary["Measure"] == "Starting retirement spending (median)"].iloc[0]
+    assert start["Fixed"] == pytest.approx(start["% of wealth"])
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["portfolios"]["Global shares"]["folder"] == "portfolios/global-shares"
     assert manifest["portfolios"]["Global shares"]["outside"] == {"GLSTOCK": 1.0}
     assert manifest["portfolios"]["Leveraged"]["folder"] == "." and "fixed" in manifest["spending_strategies"]
+    assert manifest["spending_strategies"]["percent"]["folder"] == "strategies/percent"
     for rule in ("fixed", "percent"):
         own = folder / "strategies" / rule
         for name in ("portfolio_comparison_wealth.png", "portfolio_comparison_spending.png",
                      "portfolio_comparison_retirement_age.png"):
             assert (own / name).exists()
         table = pd.read_csv(own / "portfolio_comparison_summary.csv")
-        assert list(table.columns) == ["Measure", "Kind", "Leveraged", "Global shares", "Gold in super"]
+        assert list(table.columns) == ["Measure", "Kind", "Leveraged", "Global shares"]
         ages = table.set_index("Measure").loc["Retirement age: median"]
         assert ages["Kind"] == "age" and 53.7 < ages["Global shares"] <= 62
         assert "Largest fall in wealth: median" in set(table["Measure"])
 
-    # A later run without the other portfolios or the target removes their files.
-    again = normalize_plan({**plan, "portfolios": [], "person": {**plan["person"], "retire_at_wealth": 0.0}})
-    rerun = run_plan(again, tmp_path, market=market)
-    assert rerun.variants is None and rerun.portfolio == "Leveraged" and rerun.folder == folder
-    assert not (folder / "portfolios").exists()
-    assert not list(folder.rglob("portfolio_comparison_*")) and (folder / "comparison_wealth.png").exists()
-    assert "portfolios" not in json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-
 
 @pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
                     reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
-def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypatch, processed_fixture):
+def test_app_compares_portfolios_strategies_and_a_wealth_target(tmp_path, monkeypatch, processed_fixture):
+    """One app run with two portfolios, two spending strategies and a wealth target, drawn on every results page
+    (ADR 0044, 0046, 0047, 0063, 0064, 0066)."""
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
@@ -934,7 +825,28 @@ def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
                             default_timeout=120)
+    # A label left over from an earlier rerun once reached the worker count as text and crashed the page.
+    app.session_state["calculation_cores"] = "Automatic (24 on this computer)"
     app.run()
+    assert not app.exception
+    # The wealth target: its other boxes wait for an amount; under "both" (ADR 0066) the age box beside the rule asks
+    # for the latest age instead of the earliest.
+    assert app.selectbox(key="retire_at_wealth_measure__0").disabled  # no target yet
+    assert app.selectbox(key="retire_at_wealth_rule__0").disabled
+    app.number_input(key="retire__0").set_value(60)
+    app.number_input(key="retire_at_wealth__0").set_value(1_250_000.0).run()
+    app.selectbox(key="retire_at_wealth_rule__0").set_value("both").run()
+    keys = {box.key for box in app.number_input}
+    assert "latest_retirement_age__0" in keys and "earliest_retirement_age__0" not in keys
+    assert app.session_state.plan["person"]["latest_retirement_age"] == 70
+    app.selectbox(key="retire_at_wealth_rule__0").set_value("either").run()
+    assert "earliest_retirement_age__0" in {box.key for box in app.number_input}
+    # A second strategy needs a percentage start, which ticking it sets.
+    app.checkbox(key="compare_vanguard__0").check().run()
+    assert app.session_state.plan["spending"]["compare"] == ["fixed", "vanguard"]
+    assert app.session_state.plan["spending"]["retirement"] == "percent"
+    assert any("about 2 times as long as one strategy" in c.value for c in app.caption)
+    # A second portfolio.
     assert app.text_input(key="portfolio_name__0").disabled  # nothing to tell the plan's own portfolio from
     app.number_input(key="portfolio_count__0").set_value(1).run()
     assert app.session_state.plan["portfolios"] == [{"name": "Portfolio 2", "outside": {}, "super": {}}]
@@ -948,18 +860,22 @@ def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypat
     assert app.number_input(key="alt0_outside_USLCAP3x__0").value == 40.0
     for asset, weight in (("USLCAP3x", 0.0), ("ITT3x", 0.0), ("GOLDPM2x", 0.0), ("COMM", 0.0), ("GLSTOCK", 100.0)):
         app.number_input(key=f"alt0_outside_{asset}__0").set_value(weight)
-    app.checkbox(key="compare_vanguard__0").check()
     app.number_input(key="paths__0").set_value(16)
     app.number_input(key="retirement_paths__0").set_value(3).run()
     assert not app.exception and not app.error
     assert app.session_state.plan["portfolios"] == [{"name": "Global shares", "outside": {"GLSTOCK": 1.0}, "super": {}}]
-    app.run()  # the Investments tab is drawn before the Retirement tab's tick reaches the plan
     assert any("for each of the 2 ticked strategies" in c.value for c in app.caption)
     app.button(key="run_sidebar").click().run()
     assert not app.exception and not app.error
     result = app.session_state.result
     assert list(result.variants) == ["Current", "Global shares"] and result.portfolio == "Current"
-    # The caption names the result shown, then points to any notes on the run at the foot of the page (ADR 0067).
+    assert result.strategies["vanguard"].rule == "vanguard"
+    # Outcomes: when the paths retired, above the two wealth charts.
+    assert result.retirement_paths["Retirement age"].between(53.7, 59.9).all()  # every path reached it before 60
+    labels = [metric.label for metric in app.metric]
+    assert "Median retirement age" in labels and "Reached the target early" in labels
+    assert len(app.get("vega_lite_chart")) == 3
+    # The caption names the result shown, then points to the notes on the run at the foot of the page (ADR 0067).
     assert any("Portfolio: Current. Strategy: Fixed." in c.value for c in app.caption)
     assert any(c.value.endswith("at the foot of the page.") for c in app.caption)
     assert any(h.value == "Notes on this run" for h in app.subheader)
@@ -967,19 +883,32 @@ def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypat
     app.session_state["strategy_pick__0"] = "vanguard"
     app.run()
     assert not app.exception and any("Portfolio: Global shares. Strategy: Vanguard." in c.value for c in app.caption)
-    # Each portfolio keeps its own choice of path, and each page follows the portfolio picked.
+    # Paths: each portfolio and strategy keeps its own choice of path, and opens on all paths.
     app.session_state["page"] = "Paths"
     app.run()
-    assert not app.exception and "ledger_path_global-shares_vanguard__0" in {box.key for box in app.selectbox}
+    keys = {box.key for box in app.selectbox}
+    assert "ledger_path_global-shares_vanguard__0" in keys and "ledger_path_global-shares_fixed__0" not in keys
+    picker = app.selectbox(key="ledger_path_global-shares_vanguard__0")
+    picker.set_value(picker.options[2]).run()
+    app.session_state["strategy_pick__0"] = "fixed"
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key="ledger_path_global-shares_fixed__0").value.startswith("Group: all paths")
+    app.session_state["strategy_pick__0"] = "vanguard"
+    app.run()
+    assert app.selectbox(key="ledger_path_global-shares_vanguard__0").value == picker.options[2]
+    assert not any("Session State API" in w.value for w in app.warning)
+    # Compare: the portfolios, then the strategies of the portfolio picked.
     app.session_state["page"] = "Compare"
     app.run()
     assert not app.exception
     table = app.dataframe[0].value
     assert list(table.columns) == ["Measure", "Current", "Global shares"]
     assert "Largest fall in wealth: median" in set(table["Measure"])
+    assert app.selectbox(key="compare_flow__0").value == "Spending"
     app.selectbox(key="compare_flow__0").set_value("Income tax").run()
+    app.toggle(key="compare_p10__0").set_value(True).run()
     assert not app.exception
-    # The same page compares the strategies for the portfolio picked.
     app.session_state["compare_mode__0"] = "Strategies"
     app.run()
     assert not app.exception and list(app.dataframe[0].value.columns) == ["Measure", "Fixed", "Vanguard"]
@@ -989,4 +918,11 @@ def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypat
         assert not app.exception
     folder = tmp_path / "output" / "plans" / "example-early-retirement"
     assert (folder / "strategies" / "vanguard" / "portfolio_comparison_wealth.png").exists()
+    assert (folder / "strategies" / "fixed" / "retirement_age.png").exists()
     assert (folder / "portfolios" / "global-shares" / "strategies" / "fixed" / "retirement_range.png").exists()
+    # Unticking every strategy says one is needed.
+    app.session_state["page"] = "Plan"
+    app.run()
+    for rule in ("fixed", "vanguard"):
+        app.checkbox(key=f"compare_{rule}__0").uncheck().run()
+    assert not app.exception and any(e.value == "Tick at least one strategy." for e in app.error)

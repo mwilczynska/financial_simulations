@@ -11,6 +11,37 @@ from financial_simulations.data.registry import resolve_asset
 os.environ.setdefault("FINANCIAL_SIMULATIONS_VALIDATE_CHARTS", "1")
 
 
+LAID_OUT = set()  # the file names of the report pictures laid out so far in this session
+
+
+@pytest.fixture(autouse=True)
+def quick_pictures(request, monkeypatch):
+    """Write a blank PNG of each report picture's size instead of drawing its pixels, and lay out in full the first
+    picture of each file name in the session.
+
+    Laying out formats and parses every label and tick (an unescaped ``$`` in a title raises here, as it would when
+    saving). Each portfolio and strategy of a run writes pictures of the same names from the same code, so the first
+    of each name stands for the rest. Drawing pixels is matplotlib's own work, which no test inspects except those
+    marked ``pictures``; drawing and laying out every picture took about a third of the suite's time (ADR 0068).
+    """
+    if request.node.get_closest_marker("pictures"):
+        return
+    from pathlib import Path
+
+    from matplotlib.figure import Figure
+    from PIL import Image
+
+    def savefig(self, fname, *args, **kwargs):
+        name = Path(fname).name
+        if name not in LAID_OUT:
+            self.draw_without_rendering()
+            LAID_OUT.add(name)
+        width, height = (self.get_size_inches() * self.dpi).round().astype(int)
+        Image.new("RGB", (int(width), int(height)), "white").save(fname, format="PNG")
+
+    monkeypatch.setattr(Figure, "savefig", savefig)
+
+
 @pytest.fixture(scope="session")
 def processed_fixture(tmp_path_factory):
     """Two full synthetic years of custom and fund daily observations, written once and only read by tests."""

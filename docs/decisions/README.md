@@ -73,6 +73,7 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0065](0065-keep-chart-specifications-and-hover-cells.md) | 2026-12-05 | Accepted; implemented and tested | Every chart's specification is kept until its inputs change and built without validation or chart copies; tables are converted for sending once; the Compare wealth chart and the all-paths chart follow the pointer with strips and cells instead of a nearest-point search |
 | [0066](0066-retire-at-the-target-and-the-planned-age.md) | 2026-12-06 | Accepted; implemented and tested; extends 0063 | A second wealth-target rule: retire only once both the target and the planned age are reached, so the planned age is the earliest and a path short of the target retires at a latest age (default 70) |
 | [0067](0067-notes-at-the-foot-and-a-plan-page-that-holds-still.md) | 2026-12-06 | Accepted; implemented and tested | Run notes in a card at the foot of Outcomes; the plan's problems at the foot of the Plan page and messages beside inputs in fixed places, so the page no longer jumps; the Paths page opens on all paths |
+| [0068](0068-blank-test-pictures-and-fewer-whole-runs.md) | 2026-12-06 | Accepted; implemented and tested | Tests write blank report pictures and lay out the first of each name; three app tests and two plan tests merged, and repeated runs and ledger re-runs dropped where the same code is tested elsewhere |
 
 ## When to write a record
 
