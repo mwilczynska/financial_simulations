@@ -216,24 +216,24 @@ def test_browser_app_runs_draws_every_page_and_saves_and_opens_results(tmp_path,
         app.session_state["page"] = page
         app.run()
         assert not app.exception, page
+    # The Paths page opens on all paths, the first choice, with the median path straight after it.
+    picker = app.selectbox(key="ledger_path__0")
+    assert picker.value.startswith("Group: all paths") and picker.options[1].startswith("Median ending wealth")
+    assert any(h.value.startswith("All paths (") for h in app.subheader)
+    # A group has the same stacked view as one path, from medians and averages across its paths.
+    assert [t.label for t in app.tabs] == ["Markets, wealth and money", "Year by year"]
+    assert len(app.get("vega_lite_chart")) == 1 and "CAGR" in app.dataframe[0].value
+    app.session_state["group_tabs__0"] = "Year by year"
+    app.run()
+    assert not app.exception
     # One path opens on its markets, balances and flows stacked in one chart, under the market statistics table.
+    picker.set_value(picker.options[1]).run()
     assert [t.label for t in app.tabs] == ["Markets, wealth and money", "Transfers between accounts", "Year by year", "Event log"]
     assert len(app.get("vega_lite_chart")) == 1 and "CAGR" in app.dataframe[0].value
     for tab in ("Transfers between accounts", "Year by year", "Event log"):
         app.session_state["path_tabs__0"] = tab
         app.run()
         assert not app.exception, tab
-    picker = app.selectbox(key="ledger_path__0")
-    everyone = next(option for option in picker.options if option.startswith("Group: all paths"))
-    assert picker.options.index(everyone) == 1  # straight after the median path
-    picker.set_value(everyone).run()
-    assert not app.exception and any(h.value.startswith("All paths (") for h in app.subheader)
-    # A group has the same stacked view, from medians and averages across its paths.
-    assert [t.label for t in app.tabs] == ["Markets, wealth and money", "Year by year"]
-    assert len(app.get("vega_lite_chart")) == 1 and "CAGR" in app.dataframe[0].value
-    app.session_state["group_tabs__0"] = "Year by year"
-    app.run()
-    assert not app.exception
     # The plan menu saves the results with the plan, and opens them again (ADR 0051).
     assert app.session_state.result.saved_from is None
     results, ledgers = app.checkbox(key="save_results_too"), app.checkbox(key="save_full_ledgers")
@@ -616,7 +616,7 @@ def test_app_compares_ticked_strategies_and_ignores_a_stale_cores_choice(tmp_pat
     app.session_state["strategy_pick__0"] = "vanguard"
     app.run()
     assert not app.exception
-    assert app.selectbox(key="ledger_path_vanguard__0").value.startswith("Median ending wealth")
+    assert app.selectbox(key="ledger_path_vanguard__0").value.startswith("Group: all paths")
     app.session_state["strategy_pick__0"] = "fixed"
     app.run()
     assert app.selectbox(key="ledger_path_fixed__0").value == picker.options[2]  # each strategy keeps its choice
@@ -746,6 +746,64 @@ def test_a_wealth_target_sets_each_paths_retirement_date(tmp_path, processed_fix
             assert real[row] >= 1_250_000 * (1 - 1e-12) and (real[first:row] < 1_250_000).all()
 
 
+def test_a_wealth_target_and_the_planned_age_must_both_be_reached(tmp_path, processed_fixture):
+    """ADR 0066: under the "both" rule the planned retirement age is the earliest age and the target decides after it;
+    a path still short of the target retires at latest_retirement_age."""
+    from financial_simulations.retirement.flows import milestones
+    from financial_simulations.retirement.ledger import run_ledger
+    from financial_simulations.retirement.outcomes import retirement_ages
+    from financial_simulations.retirement.paths import strategy_ledgers
+    from financial_simulations.retirement.plan import retirement_window, retiring_on, strategy_plan, wealth_target
+
+    plan = default_plan()  # born 15 September 1972; starts 1 July 2026 with 1,115,000 dollars
+    assert plan["person"]["retire_at_wealth_rule"] == "either" and retirement_window(plan) == (0, 55)
+    # The earliest-age box belongs to the "either" rule: here it is kept but unused, so 63 is not a problem.
+    plan["person"].update(retirement_age=56, retire_at_wealth=1_250_000.0, retire_at_wealth_rule="both",
+                          latest_retirement_age=62, earliest_retirement_age=63)
+    plan["market"].update(paths=16, retirement_paths=3)
+    plan = normalize_plan(plan)
+    assert retirement_window(plan) == (56, 62)
+    target = wealth_target(plan)
+    assert target.earliest == date(2028, 9, 15)
+    assert load_plan_text(plan_to_toml(plan), "plan.toml") == plan
+    with pytest.raises(PlanError, match="latest_retirement_age: cannot be before person.retirement_age"):
+        normalize_plan({**plan, "person": {**plan["person"], "latest_retirement_age": 55}})
+    either = {**plan["person"], "retire_at_wealth_rule": "either", "earliest_retirement_age": 54}
+    assert retirement_window(normalize_plan({**plan, "person": either})) == (54, 56)
+    assert retirement_window(normalize_plan({**plan, "person": {**plan["person"], "retire_at_wealth": 0.0}})) == (0, 56)
+
+    market = load_plan_markets(plan["assets"], processed_fixture, currency="AUD")
+    run = run_plan(plan, tmp_path, market=market)
+    assert any("not before age 56 and no later than age 62" in note for note in run.notes)
+    dates = run.retirement_paths.set_index("Path")["Retirement date"]
+    assert dates.between("2028-09-15", "2034-09-15").all()  # from the planned age to the latest age
+    summary = retirement_ages(plan, run.retirement_paths)
+    assert (summary["earliest"], summary["latest"], summary["rule"]) == (56, 62, "both")
+    assert (summary["ages"] >= 56).all()
+    end = date(2036, 6, 30)
+    assert milestones(plan, date(2026, 7, 1), end)["Event"].str.contains("Retire by 62").any()
+    assert (run.folder / "retirement_age.png").exists()
+
+    # Each path's ledger is the ordinary ledger for its date; wealth was below the target at every close from the
+    # one before the planned birthday to the one before the date, unless the date is the planned birthday itself.
+    one = strategy_plan(plan, plan["spending"]["compare"][0])
+    start = date(2026, 7, 1)
+    for path in range(3):
+        returns = run.portfolios.returns_for(market, path)
+        ((_, result),) = strategy_ledgers([one], market, returns)
+        assert result.retirement_date.isoformat() == dates.loc[path]
+        inputs, scenario, years, _ = build_inputs(one, market=market, returns=returns)
+        assert scenario.person.retirement_date == date(2034, 9, 15)  # the latest age
+        own = run_ledger(inputs, retiring_on(one, scenario, years, result.retirement_date), years)
+        pd.testing.assert_frame_equal(result.daily, own.daily, check_exact=True)
+        row = (result.retirement_date - start).days - 1
+        real = result.daily["total"].to_numpy() / 1.025 ** (np.arange(len(result.daily)) / 365.25)
+        first = (target.earliest - start).days - 1
+        assert (real[first:row] < 1_250_000).all()
+        if result.retirement_date < date(2034, 9, 15):
+            assert real[row] >= 1_250_000 * (1 - 1e-12)
+
+
 @pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
                     reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
 def test_app_shows_when_the_paths_retire_for_a_wealth_target(tmp_path, monkeypatch, processed_fixture):
@@ -759,8 +817,16 @@ def test_app_shows_when_the_paths_retire_for_a_wealth_target(tmp_path, monkeypat
                             default_timeout=120)
     app.run()
     assert app.selectbox(key="retire_at_wealth_measure__0").disabled  # no target yet
+    assert app.selectbox(key="retire_at_wealth_rule__0").disabled
     app.number_input(key="retire__0").set_value(60)
-    app.number_input(key="retire_at_wealth__0").set_value(1_250_000.0)
+    app.number_input(key="retire_at_wealth__0").set_value(1_250_000.0).run()
+    # Under "both" (ADR 0066) the age box beside the rule asks for the latest age instead of the earliest.
+    app.selectbox(key="retire_at_wealth_rule__0").set_value("both").run()
+    keys = {box.key for box in app.number_input}
+    assert "latest_retirement_age__0" in keys and "earliest_retirement_age__0" not in keys
+    assert app.session_state.plan["person"]["latest_retirement_age"] == 70
+    app.selectbox(key="retire_at_wealth_rule__0").set_value("either").run()
+    assert "earliest_retirement_age__0" in {box.key for box in app.number_input}
     app.number_input(key="paths__0").set_value(16)
     app.number_input(key="retirement_paths__0").set_value(3).run()
     app.button(key="run_sidebar").click().run()
@@ -893,11 +959,14 @@ def test_app_compares_portfolios_and_shows_each_ones_results(tmp_path, monkeypat
     assert not app.exception and not app.error
     result = app.session_state.result
     assert list(result.variants) == ["Current", "Global shares"] and result.portfolio == "Current"
-    assert any(c.value.endswith("Portfolio: Current. Strategy: Fixed.") for c in app.caption)
+    # The caption names the result shown, then points to any notes on the run at the foot of the page (ADR 0067).
+    assert any("Portfolio: Current. Strategy: Fixed." in c.value for c in app.caption)
+    assert any(c.value.endswith("at the foot of the page.") for c in app.caption)
+    assert any(h.value == "Notes on this run" for h in app.subheader)
     app.session_state["portfolio_pick__0"] = "Global shares"
     app.session_state["strategy_pick__0"] = "vanguard"
     app.run()
-    assert not app.exception and any(c.value.endswith("Portfolio: Global shares. Strategy: Vanguard.") for c in app.caption)
+    assert not app.exception and any("Portfolio: Global shares. Strategy: Vanguard." in c.value for c in app.caption)
     # Each portfolio keeps its own choice of path, and each page follows the portfolio picked.
     app.session_state["page"] = "Paths"
     app.run()

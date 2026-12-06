@@ -508,8 +508,10 @@ and indices. A higher $y_a$ means more tax paid along the way and less deferred.
 - **Salary** in financial year $m$ after the start is $\text{salary}_0\,(1+g)^m$, with $g$ = [[wage]], paid in 26
   fortnights until the retirement date. Salary sacrifice grows with it.
 - **The retirement date** is the birthday of the planned retirement age. With a wealth target (Plan, You) it is
-  found on each path: the day after wealth in today's dollars first closes at or above the target, and that
-  birthday at the latest. Everything else follows from the date exactly as for a fixed one.
+  found on each path: the day after wealth in today's dollars first closes at or above the target. Either that
+  birthday is the latest date (*the target or the planned age*, whichever comes first), or it is the earliest and
+  a path still short of the target retires on the latest-age birthday (*the target and the planned age*).
+  Everything else follows from the date exactly as for a fixed one.
 - **Tax withheld** each payday is 1/26 of the income tax on a full year of that salary alone. The 30 June assessment
   settles the rest (investment income, capital gains, part years) on 31 October, as a payment or a refund.
 - **Super guarantee** is [[sg]] of pay up to the maximum contribution base.

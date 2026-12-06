@@ -36,16 +36,18 @@ def selected_ledger(run, path):
 
 
 def choices_for(run, d):
-    """The picker's options: the median path, the groups, then every path from the worst ending wealth."""
+    """The picker's options: all paths (the default), the median path, the other groups, then every path from the
+    worst ending wealth."""
     outcomes = d.outcomes.sort_values("Ending wealth")
     ranks = ending_percentiles(outcomes)
-    choices = {f"Median ending wealth · path {run.representative_path}": run.representative_path}
-    headings = {}
+    choices, headings = {}, {}
     for name, members in d.groups.items():
         label = "all paths" if name == "All paths" else name if name in TIERS else f"the {name.lower()}"
         choice = f"Group: {label} · {plural(len(members), 'path')}"
         choices[choice] = members
         headings[choice] = name if name == "All paths" or name in TIERS else f"The {name.lower()} of paths"
+        if name == "All paths":
+            choices[f"Median ending wealth · path {run.representative_path}"] = run.representative_path
     for path, tier in zip(outcomes["Path"].astype(int), outcomes["Outcome"]):
         choices[f"Path {path} · {ordinal(ranks[path])} percentile · {tier.lower()}"] = path
     return choices, headings, ranks
@@ -57,8 +59,9 @@ def page(run):
     choices, headings, ranks = choices_for(run, d)
     picked = st.selectbox("Path or group to inspect", list(choices),
                           key=sticky_choice(result_key(run, "ledger_path"), list(choices)),
-                          help=f"The default is path {run.representative_path}: its ending wealth is closest to the "
-                               "median. A median ending does not make every year median. Groups summarise several paths: "
+                          help="The default is all paths, summarised. Path "
+                               f"{run.representative_path} comes next: its ending wealth is closest to the median, "
+                               "though a median ending does not make every year median. Groups summarise several paths: "
                                "the outcome groups are the headline tiles on the Outcomes page, and the others rank "
                                "paths by ending wealth, so the worst 5% is what bad outcomes typically look like, not "
                                "one unlucky path. Single paths follow, from the worst ending wealth to the best.")

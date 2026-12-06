@@ -271,7 +271,9 @@ above a target. On day *n* of the run (the first day is 0) the target is
 so with `growth` set to the CPI assumption the amount is in today's dollars. `measure` names the daily column
 compared with it, `total` or `spendable`. A close counts when the next day is in the run, is not before `earliest`
 and is before the scenario's own retirement date, which stays the latest date. Every calendar day's close is
-checked, observation day or not.
+checked, observation day or not. The ledger knows only this window: the planner's two rules for combining a target
+with the planned retirement age ([ADR 0066](../decisions/0066-retire-at-the-target-and-the-planned-age.md)) differ
+only in which birthdays it puts at `earliest` and on the scenario.
 
 `run_ledger_branches(path, scenarios, rules_by_year, target=..., retiring=...)` runs the first scenario until such
 a close, keeps the state at the start of the next day *d*, calls `retiring(d)` for the scenarios with retirement

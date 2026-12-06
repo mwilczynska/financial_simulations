@@ -32,20 +32,14 @@ TABS = ("Wealth", "Risk over time", "Spending", "Age Pension", "Money in and out
 def page(run):
     run = header(run, "Outcomes", None)
     d = derived(run)
-    outcomes, plan = d.outcomes, run.plan
-    paths = run.retirement_paths
-    unsupported = int((paths["Status"] == "unsupported").sum())
+    outcomes = d.outcomes
+    notes = run_notes(run, d)
     st.caption(f"{plural(len(outcomes), 'market path')} through the daily tax ledger, {d.start:%d %B %Y} to "
                f"{d.end:%d %B %Y} (age {d.end_age}). All amounts are in today's dollars."
                + (f" Portfolio: {run.portfolio}." if len(run.variants or {}) > 1 else "")
-               + (f" Strategy: {STRATEGY_NAMES[run.rule]}." if len(run.strategies or {}) > 1 else ""))
-    for note in run.notes:
-        st.warning(note)
-    if unsupported:
-        reasons = paths.loc[paths["Status"] == "unsupported", "Reason"].value_counts()
-        st.warning(f"{plural(unsupported, 'path')} reached a rule this model does not support and are left out, so the "
-                   "shares below are conditional on the others: "
-                   + "; ".join(f"{count} × {reason}" for reason, count in reasons.items()))
+               + (f" Strategy: {STRATEGY_NAMES[run.rule]}." if len(run.strategies or {}) > 1 else "")
+               + (f" {plural(len(notes), 'note')} on this run {'is' if len(notes) == 1 else 'are'} at the foot of the "
+                  "page." if notes else ""))
     headline(run, d)
     tabs = kept_tabs(result_key(run, "outcome_tabs"), list(TABS))
     bodies = (wealth_tab, risk_tab, spending_tab, age_pension_tab, flows_tab, tables_tab)
@@ -53,6 +47,32 @@ def page(run):
         if tab.open:
             with tab:
                 body(run)
+    if notes:
+        with card("notes"):
+            st.subheader("Notes on this run")
+            for note in notes:
+                st.warning(note)
+
+
+def run_notes(run, d):
+    """What to bear in mind about this run's results: the run's own notes, paths left out and a short horizon.
+
+    They are drawn at the foot of the page, not above the results.
+    """
+    notes = list(run.notes)
+    paths = run.retirement_paths
+    unsupported = int((paths["Status"] == "unsupported").sum())
+    if unsupported:
+        reasons = paths.loc[paths["Status"] == "unsupported", "Reason"].value_counts()
+        notes.append(f"{plural(unsupported, 'path')} reached a rule this model does not support and are left out, so "
+                     "the shares on this page are conditional on the others: "
+                     + "; ".join(f"{count} × {reason}" for reason, count in reasons.items()))
+    if d.end_age < SHORT_HORIZON_AGE:
+        notes.append(f"The simulation stops at age {d.end_age}, so the outcome shares cover only the years to "
+                     f"{d.end.year}: money can still run out later"
+                     + (", and the Age Pension (from 67) is not reached" if d.pension_from > d.end else "")
+                     + f". Raise *Years to simulate* (Plan, Assumptions) to run to age {SHORT_HORIZON_AGE} or beyond.")
+    return notes
 
 
 def headline(run, d):
@@ -63,11 +83,6 @@ def headline(run, d):
         chart_title("Will the money last?",
                     f"Every path, by the worst it reached before {d.end:%B %Y} (age {d.end_age}).")
         tier_headline(shares, counts, TIER_NOTES)
-    if d.end_age < SHORT_HORIZON_AGE:
-        st.warning(f"The simulation stops at age {d.end_age}, so these shares cover only the years to {d.end.year}: money "
-                   f"can still run out later"
-                   + (", and the Age Pension (from 67) is not reached" if d.pension_from > d.end else "")
-                   + f". Raise *Years to simulate* (Plan, Assumptions) to run to age {SHORT_HORIZON_AGE} or beyond.")
     spending = outcomes["Average retired-year spending"].dropna()
     a, b, c, e = st.columns(4)
     a.metric("Average spending per retired year", compact(float(spending.median())) if len(spending) else "–",
@@ -108,11 +123,12 @@ def retirement_card(run, summary):
     measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
     with card("retirement_age"):
         chart_title("When you retire",
-                    f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, and no "
-                    f"later than age {summary['latest']}. Each path has its own date.")
+                    f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, "
+                    + (f"not before age {summary['earliest']} and " if summary["earliest"] else "")
+                    + f"no later than age {summary['latest']}. Each path has its own date.")
         a, b, c, e = st.columns(4)
         a.metric("Median retirement age", f"{summary['median']:.1f}")
-        b.metric("One path in ten retired before", f"{summary['P10']:.1f}")
+        b.metric("One path in ten retired by", f"{summary['P10']:.1f}")
         c.metric("One path in ten retired after", f"{summary['P90']:.1f}")
         e.metric("Reached the target early", f"{summary['reached']:.0%}",
                  help=f"The share of paths whose wealth reached the target before age {summary['latest']}. The others "

@@ -22,7 +22,8 @@ It runs locally in your browser. Your plan and results never leave your machine.
 - **Will the money last?** Every simulated future is classed as self-funded, on a part or full Age Pension, or ran out.
 - **How much can I spend?** Compare four retirement spending strategies on identical markets.
 - **Which portfolio?** Compare up to six portfolios on the same simulated markets, with everything else unchanged.
-- **When can I retire?** Set a wealth target and see the age at which each simulated future reaches it.
+- **When can I retire?** Set a wealth target and see the age at which each simulated future reaches it, either in
+  place of a planned age or only once that age is reached as well.
 - **What happens in a bad market?** Open any single path and follow each account, tax bill and transfer.
 - **What does my portfolio do?** See its history since 1970 and the range of simulated returns.
 

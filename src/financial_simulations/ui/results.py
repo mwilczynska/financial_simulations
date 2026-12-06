@@ -9,6 +9,7 @@ import streamlit as st
 from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones
 from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes,
                                                        retirement_ages, state_shares, yearly_states)
+from financial_simulations.retirement.plan import retirement_window
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.superannuation import access_date, age_on, birthday
@@ -126,7 +127,8 @@ def strategy_text(plan):
     """A plain statement of how retirement spending is set and paid."""
     spending, person = plan["spending"], plan["person"]
     born = date.fromisoformat(person["date_of_birth"])
-    retire = birthday(born.isoformat(), person["retirement_age"])
+    earliest, latest = retirement_window(plan)
+    retire = birthday(born.isoformat(), latest)
     access = access_date(born.isoformat(), load_ruleset("2026-27"), retire)
     cpi = plan["assumptions"]["cpi_annual"]
     real = spending["real_change"]
@@ -154,13 +156,15 @@ def strategy_text(plan):
     if rule != "fixed" and spending["maximum"]:
         bounds.append(f"never above \\${spending['maximum']:,.0f}")
     pension = int(plan["pension"]["start_age"])
-    when = f"You retire on {retire:%d %B %Y} (age {person['retirement_age']})."
+    when = f"You retire on {retire:%d %B %Y} (age {latest})."
     if person.get("retire_at_wealth"):
         measure = "total wealth" if person.get("retire_at_wealth_measure", "total") == "total" else "spendable wealth"
+        both = person.get("retire_at_wealth_rule", "either") == "both"
         when = (f"You retire the day after your {measure} first reaches **\\${person['retire_at_wealth']:,.0f}** in "
                 "today's dollars"
-                + (f", not before age {person['earliest_retirement_age']}" if person.get("earliest_retirement_age") else "")
-                + f", and on {retire:%d %B %Y} (age {person['retirement_age']}) at the latest. Each market path has its "
+                + (f", not before your planned retirement age of {earliest}" if both
+                   else f", not before age {earliest}" if earliest else "")
+                + f", and on {retire:%d %B %Y} (age {latest}) at the latest. Each market path has its "
                 "own retirement date; the dates below are for retiring at the latest age.")
     return (f"{when} Retirement spending starts at {start}. {how}"
             + (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")

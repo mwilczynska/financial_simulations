@@ -208,13 +208,13 @@ def write_retirement_age_plot(output: Path, plan, retirement_paths) -> bool:
     if summary is None:
         return False
     measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
-    earliest = plan["person"].get("earliest_retirement_age")
+    earliest = summary["earliest"]
     with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
         fig, ax = _figure("When you retire",
                           f"Retirement is the day after {measure} first reaches \\${summary['target']:,.0f} in today's "
-                          f"dollars, and no later than age {summary['latest']}"
-                          + (f"; not before age {earliest}" if earliest else "")
-                          + f"\n{len(summary['ages'])} paths: median age {summary['median']:.1f}, one in ten before "
+                          "dollars, " + (f"not before age {earliest} and " if earliest else "")
+                          + f"no later than age {summary['latest']}"
+                          + f"\n{len(summary['ages'])} paths: median age {summary['median']:.1f}, one in ten by "
                           f"{summary['P10']:.1f} and one in ten after {summary['P90']:.1f}; {summary['reached']:.0%} reached "
                           "the target before the latest age")
         frame = retired_by_age(summary["ages"])
@@ -418,13 +418,16 @@ def write_portfolio_comparison(output: Path, plan, runs: dict):
     lines = retirement_age_lines(runs)
     if lines.empty:
         return
-    latest, person = plan["person"]["retirement_age"], plan["person"]
+    from financial_simulations.retirement.plan import retirement_window
+
+    (earliest, latest), person = retirement_window(plan), plan["person"]
     measure = "total wealth" if person.get("retire_at_wealth_measure", "total") == "total" else "spendable wealth"
     with matplotlib.rc_context({"font.family": "DejaVu Sans"}):
         fig, ax = _figure("Portfolios: when you retire",
                           f"Share of the same {len(lines) // len(runs)} paths retired by each age; retirement is the "
                           f"day after {measure} first reaches \\${person['retire_at_wealth']:,.0f} in today's dollars,"
-                          f"\nand no later than age {latest}")
+                          "\n" + (f"not before age {earliest} and " if earliest else "and ")
+                          + f"no later than age {latest}")
         low = min(float(lines["Age"].min()), latest - 1.0) - 0.25
         for name in runs:
             part = lines.loc[lines["Portfolio"] == name]

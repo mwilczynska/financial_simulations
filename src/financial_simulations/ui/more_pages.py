@@ -6,6 +6,7 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import PORTFOLIO_COLOURS
 from financial_simulations.retirement.flows import milestones
+from financial_simulations.retirement.plan import retirement_window
 from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEASURES, OUTFLOWS, STRATEGY_COLOURS,
                                                                STRATEGY_NAMES, available_flows, comparison_table,
                                                                portfolio_colours, portfolio_measures,
@@ -168,10 +169,11 @@ def comparison(runs, names, colours, marks, measures, words):
             else pd.DataFrame())
     if not ages.empty:
         with card("compareages"):
-            latest = next(iter(runs.values())).plan["person"]["retirement_age"]
+            earliest, latest = retirement_window(next(iter(runs.values())).plan)
             chart_title("When you retire", "The share of paths retired by each age, one line per portfolio. Each path "
-                                           "retires the day after its wealth first reaches the target, and at "
-                                           f"{latest} at the latest.")
+                                           "retires the day after its wealth first reaches the target"
+                                           + (f", not before {earliest}" if earliest else "")
+                                           + f", and at {latest} at the latest.")
             draw_once(("compare_ages", *kept), lambda: ages_chart(ages, keys, names, colour, column, latest))
     with card("comparewealth"):
         left, right = st.columns([3, 1.4], vertical_alignment="center")

@@ -8,7 +8,7 @@ import pandas as pd
 
 from financial_simulations.markets.resampling import Sampler, sample_indices
 from financial_simulations.data.plan_markets import plan_markets
-from financial_simulations.retirement.plan import future_observations, horizon
+from financial_simulations.retirement.plan import future_observations, horizon, retirement_window
 from financial_simulations.retirement.real import stock_deflator
 from financial_simulations.rules.au.superannuation import birthday
 
@@ -125,7 +125,7 @@ def _calendar_years(dates, snapshots, values) -> list[tuple[int, np.ndarray]]:
 
 def retirement_start(plan: dict) -> date:
     start, _, _ = horizon(plan)
-    return max(start, birthday(plan["person"]["date_of_birth"], plan["person"]["retirement_age"]))
+    return max(start, birthday(plan["person"]["date_of_birth"], retirement_window(plan)[1]))
 
 
 def analyse_portfolios(plan: dict, market, target_dates, progress=None, indices=None) -> PortfolioAnalysis:

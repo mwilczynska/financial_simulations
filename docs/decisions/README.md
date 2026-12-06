@@ -71,6 +71,8 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0063](0063-retire-at-a-wealth-target.md) | 2026-12-05 | Accepted; implemented and tested | Optional wealth target: retirement is the day after wealth in today's dollars first closes at or above it, found on each path, and the retirement age at the latest; results show when the paths retired |
 | [0064](0064-compare-portfolios-on-shared-paths.md) | 2026-12-05 | Accepted; implemented and tested | A plan can name up to five other portfolios; each runs on the same market paths with every other input unchanged, and the Compare page and PNG plots set them side by side |
 | [0065](0065-keep-chart-specifications-and-hover-cells.md) | 2026-12-05 | Accepted; implemented and tested | Every chart's specification is kept until its inputs change and built without validation or chart copies; tables are converted for sending once; the Compare wealth chart and the all-paths chart follow the pointer with strips and cells instead of a nearest-point search |
+| [0066](0066-retire-at-the-target-and-the-planned-age.md) | 2026-12-06 | Accepted; implemented and tested; extends 0063 | A second wealth-target rule: retire only once both the target and the planned age are reached, so the planned age is the earliest and a path short of the target retires at a latest age (default 70) |
+| [0067](0067-notes-at-the-foot-and-a-plan-page-that-holds-still.md) | 2026-12-06 | Accepted; implemented and tested | Run notes in a card at the foot of Outcomes; the plan's problems at the foot of the Plan page and messages beside inputs in fixed places, so the page no longer jumps; the Paths page opens on all paths |
 
 ## When to write a record
 

@@ -17,12 +17,16 @@ private_hospital_cover = true
 homeowner = true
 other_assets = 0.0
 # Retire once wealth reaches this many of today's dollars (0 = off): the day after it first closes at or above the
-# amount, found on each market path separately. retirement_age is then the latest age. The measure is "total" wealth
-# (everything less loans) or "spendable" (without an investment property and its loan). earliest_retirement_age
-# (0 = any) stops the target retiring you before that birthday.
+# amount, found on each market path separately. The measure is "total" wealth (everything less loans) or "spendable"
+# (without an investment property and its loan). retire_at_wealth_rule says how the target and retirement_age combine:
+# "either" retires at whichever comes first, so retirement_age is the latest age, and earliest_retirement_age (0 = any)
+# stops the target retiring you before that birthday; "both" retires only once both are reached, so retirement_age is
+# the earliest age, and a path still short of the target retires at latest_retirement_age.
 retire_at_wealth = 0.0
 retire_at_wealth_measure = "total"
 earliest_retirement_age = 0
+retire_at_wealth_rule = "either"
+latest_retirement_age = 70
 
 [employment]
 annual_salary = 160000.0

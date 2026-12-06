@@ -15,7 +15,7 @@ from financial_simulations.retirement.plan import (MAX_PORTFOLIOS, PORTFOLIO_NAM
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.tax import IncomeYear, assess
 from financial_simulations.ui.state import cached_market, calculation_cores, key
-from financial_simulations.ui.theme import card, explain
+from financial_simulations.ui.theme import card, explain, notice
 
 
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -55,8 +55,9 @@ def weights_editor(current, assets, name):
             weights[asset] = st.number_input(f"{asset} %", 0.0, 100.0, round(current.get(asset, 0.0) * 100, 4), 5.0,
                                              key=key(f"{name}_{asset}"), format="%.1f") / 100
     total = sum(weights.values())
+    # One line either way, so the page does not move as the total passes through 100%.
     if abs(total - 1) > 1e-6:
-        st.warning(f"These weights total {total:.1%}; adjust them to 100%.")
+        st.caption(f":orange[:material/warning: **These weights total {total:.1%}**; adjust them to 100%.]")
     else:
         st.caption("Weights total 100%. The balance today and future purchases use this mix.")
     return {a: w for a, w in weights.items() if w > 0}
@@ -77,30 +78,56 @@ def inputs_you(plan):
             a, b = st.columns(2)
             person["retirement_age"] = int(a.number_input(
                 "Planned retirement age", 18, 80, int(person["retirement_age"]), 1, key=key("retire"),
-                help="Salary stops on this birthday. With a wealth target below, this is the latest age you retire."))
+                help="Salary stops on this birthday. With a wealth target below, this is the latest age you retire, "
+                     "or the earliest if you retire only once you reach both the target and this age."))
             with b:
                 st.markdown("&nbsp;")
                 person["private_hospital_cover"] = st.checkbox(
                     "Private hospital cover", person["private_hospital_cover"], key=key("cover"),
                     help="Cover avoids the Medicare levy surcharge.")
             # Retire once wealth reaches a target (ADR 0063): each market path then has its own retirement date.
-            a, b, c = st.columns([1.3, 1, 1])
+            a, b = st.columns([1.3, 1])
             person["retire_at_wealth"] = float(a.number_input(
                 "Retire once wealth reaches ($, 0 = off)", 0.0, 1e10, float(person.get("retire_at_wealth", 0.0)), 50000.0,
                 key=key("retire_at_wealth"),
                 help="In today's dollars. You retire the day after your wealth first closes at or above this amount, on "
-                     "each market path separately, and at the planned retirement age if it never does. 0 retires at "
-                     "the planned age on every path."))
+                     "each market path separately; the choice below says how it combines with the planned retirement "
+                     "age. 0 retires at the planned age on every path."))
+            off = not person["retire_at_wealth"]
             measures = {"total": "Total wealth", "spendable": "Spendable wealth"}
             person["retire_at_wealth_measure"] = b.selectbox(
                 "Measured on", list(measures), index=list(measures).index(person.get("retire_at_wealth_measure", "total")),
-                format_func=measures.get, key=key("retire_at_wealth_measure"), disabled=not person["retire_at_wealth"],
+                format_func=measures.get, key=key("retire_at_wealth_measure"), disabled=off,
                 help="Total wealth is everything less loans, including an investment property's equity. Spendable "
                      "wealth leaves the property and its loan out.")
-            person["earliest_retirement_age"] = int(c.number_input(
-                "Not before age (0 = any)", 0, 80, int(person.get("earliest_retirement_age", 0)), 1,
-                key=key("earliest_retirement_age"), disabled=not person["retire_at_wealth"],
-                help="The target cannot retire you before this birthday."))
+            # Whichever comes first, or only once both are reached (ADR 0066). The age box beside it keeps its place
+            # and size: the earliest age for the first rule, the latest for the second.
+            a, b = st.columns([1.3, 1])
+            rules = {"either": "The target or the planned age", "both": "The target and the planned age"}
+            person["retire_at_wealth_rule"] = a.selectbox(
+                "Retire when you reach", list(rules), index=list(rules).index(person.get("retire_at_wealth_rule", "either")),
+                format_func=rules.get, key=key("retire_at_wealth_rule"), disabled=off,
+                help="**Or:** whichever comes first. The planned retirement age is the latest age, and *Not before age* "
+                     "stops the target retiring you too early. **And:** only once you have reached both. The planned "
+                     "retirement age is the earliest age, so no path retires before it, and a path still short of the "
+                     "target retires at the *Latest age*.")
+            if person["retire_at_wealth_rule"] == "both":
+                person["latest_retirement_age"] = int(b.number_input(
+                    "Latest age", 18, 80, int(person.get("latest_retirement_age", 70)), 1,
+                    key=key("latest_retirement_age"), disabled=off,
+                    help="A path whose wealth has not reached the target by this birthday retires on it. It cannot be "
+                         "before the planned retirement age."))
+            else:
+                person["earliest_retirement_age"] = int(b.number_input(
+                    "Not before age (0 = any)", 0, 80, int(person.get("earliest_retirement_age", 0)), 1,
+                    key=key("earliest_retirement_age"), disabled=off,
+                    help="The target cannot retire you before this birthday."))
+            both = person["retire_at_wealth_rule"] == "both"
+            notice(None if off else
+                   "The latest age cannot be before the planned retirement age."
+                   if both and person["latest_retirement_age"] < person["retirement_age"] else
+                   "*Not before age* cannot be after the planned retirement age, which is the latest age."
+                   if not both and person["earliest_retirement_age"] > person["retirement_age"] else None)
         with card("work"):
             st.subheader("Work")
             employment["annual_salary"] = money("Gross annual salary (AUD, excluding super)", employment["annual_salary"], "salary",
@@ -280,14 +307,14 @@ def property_inputs(plan):
                        else date(start.year + 5, start.month, start.day))
             estate["move_in_date"] = date_fields("Move-in date", current, "property_move_date", start.year,
                                                  start.year + 80)
-            if estate["move_in_date"] <= plan["plan"]["start_date"]:
-                st.warning("The move-in date must be after the plan's start date.")
+            notice("The move-in date must be after the plan's start date."
+                   if estate["move_in_date"] <= plan["plan"]["start_date"] else None)
         else:
             estate["move_in_date"] = None
     else:
         estate["move_in_date"] = None
     if estate["loan"] > 0 and estate["interest_only_years"] >= estate["years"]:
-        st.warning("Interest-only years must be shorter than the loan's years left.")
+        notice("Interest-only years must be shorter than the loan's years left.")
         return
     year = property_first_year(estate)
     st.metric("Net cash, first year", dollars(year["net"]),
@@ -358,13 +385,12 @@ def work_summary(plan):
                       else "of costs and repayments beyond its rent, paid from pay.") + " Tax on its rent is not included.")
     if fixed and surplus > invested + extra + 1:
         st.caption(f"About ${surplus - invested - extra:,.0f} a year of leftover pay stays in cash, earning the cash interest rate.")
-    if fixed and plan["outside"]["contribution_per_year"] > max(surplus, 0) + 1:
-        st.warning("The fixed outside contribution is more than is left after tax and spending; only what is available "
-                   "above the cash buffer is invested each payday.")
-    if concessional > rules["concessional_cap"]:
-        st.warning(f"Super guarantee plus salary sacrifice (${concessional:,.0f}) is above the ${rules['concessional_cap']:,.0f} "
-                   "concessional cap. Unless you have carried-forward unused cap, the run will stop with an "
-                   "excess-contributions message.")
+    notice("The fixed outside contribution is more than is left after tax and spending; only what is available "
+           "above the cash buffer is invested each payday."
+           if fixed and plan["outside"]["contribution_per_year"] > max(surplus, 0) + 1 else None)
+    notice(f"Super guarantee plus salary sacrifice (${concessional:,.0f}) is above the ${rules['concessional_cap']:,.0f} "
+           "concessional cap. Unless you have carried-forward unused cap, the run will stop with an "
+           "excess-contributions message." if concessional > rules["concessional_cap"] else None)
     explain("Each fortnight your salary after sacrifice goes into cash. Spending (monthly) and tax (each 31 October) are "
             "paid from it. Then either everything above the cash buffer, or your fixed contribution, buys the outside "
             "portfolio (choose on the Investments tab). From retirement, all cash above the buffer is reinvested "
@@ -511,8 +537,7 @@ def inputs_investments(plan):
                             "ticker you already have brings it up to date.")
         press.button("Download", on_click=download_ticker, icon=":material/download:", width="stretch")
         level, message = st.session_state.pop("ticker_message", (None, None))
-        if level:
-            (st.success if level == "success" else st.error)(message)
+        notice(message, "success" if level == "success" else "error")
         explain(ticker_guide([t for t in options if t not in TICKERS and t in downloaded]),
                 "What these tickers are, and adding others")
     left, right = st.columns(2, gap="medium")
@@ -628,8 +653,8 @@ def compared_portfolios(plan, names):
                             st.markdown(f"**{title} mix**")
                             entry[account] = weights_editor(entry.get(account) or plan[account]["weights"], names,
                                                             f"alt{i}_{account}")
-                if not entry["outside"] and not entry["super"]:
-                    st.warning("Untick one of the boxes and enter a mix that differs from the portfolio above.")
+                notice("Untick one of the boxes and enter a mix that differs from the portfolio above."
+                       if not entry["outside"] and not entry["super"] else None)
 
 
 def strategy_notes(spending, compare):
@@ -809,8 +834,8 @@ def year_to_date_inputs(plan):
             key=key("ytd_prior_year_tax"), format="%.0f", help="Due 31 October, or at the start date if that is later."))
         ytd["entered"] = st.checkbox("These are my amounts for this financial year so far (zeros where none)", ytd["entered"],
                                      key=key("ytd_entered"), disabled=not midyear and not ytd["entered"])
-        if midyear and not ytd["entered"]:
-            st.warning("The start date is after 1 July: confirm these amounts before running.")
+        notice("The start date is after 1 July: confirm these amounts before running."
+               if midyear and not ytd["entered"] else None)
 
 
 def inputs_assumptions(plan):

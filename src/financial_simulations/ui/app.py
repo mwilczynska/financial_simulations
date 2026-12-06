@@ -25,7 +25,7 @@ from financial_simulations.ui.charts import SHOWN_PATHS, shown_paths  # noqa: F4
 from financial_simulations.ui.results import no_results
 from financial_simulations.ui.state import (PLANS_DIR, affected, cached_market, calculation_cores,  # noqa: F401
                                             clear_result_caches, keep_sticky, key, load_into_session, ordinal)
-from financial_simulations.ui.theme import apply_styles
+from financial_simulations.ui.theme import apply_styles, notice
 
 
 PAGES = {"Plan": ":material/edit_note: Plan", "Outcomes": ":material/insights: Outcomes",
@@ -216,8 +216,6 @@ def main():
         st.rerun()
     run = st.session_state.result
     if page == "Plan":
-        if problems:
-            st.error("The plan has problems to fix before it can run:\n" + "\n".join(f"- `{p}`" for p in problems))
         inputs.page(plan)
         # The page's widgets changed the plan after it was checked above. When that changes what is wrong with it,
         # draw again, so the bar's status, the Run button and the list of problems are those of the plan on screen.
@@ -228,6 +226,10 @@ def main():
             now = exc.problems
         if now != problems:
             st.rerun()
+        # At the foot of the page: a list that came and went above the inputs would move every input below it to a
+        # new position, where Streamlit redraws it, and the page jumped.
+        notice("The plan has problems to fix before it can run:\n" + "\n".join(f"- `{p}`" for p in problems)
+               if problems else None, "error")
         return
     if run is None:
         no_results(page)

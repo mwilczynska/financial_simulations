@@ -130,6 +130,17 @@ def legend(items):
     st.html(f"<div class='key'>{''.join(parts)}</div>")
 
 
+def notice(message=None, kind="warning"):
+    """A message in a place drawn whether or not there is a message.
+
+    Streamlit knows each element by its position, so a message that comes and goes would move everything after it to
+    a new position and redraw it, which makes the page jump. An empty placeholder keeps the positions.
+    """
+    slot = st.empty()
+    if message:
+        getattr(slot, kind)(message)
+
+
 def explain(text, label="How to read this"):
     """The long explanation of a chart, folded away under it."""
     with st.expander(label, icon=":material/help:"):

@@ -106,17 +106,30 @@ version 3 files, which have no `market.currency` and load as `USD` (ADR 0061).
 
 **Retiring at a wealth target** ([ADR 0063](../decisions/0063-retire-at-a-wealth-target.md)). `[person]` has
 `retire_at_wealth` (today's dollars; 0, the default, retires at `retirement_age` on every path),
-`retire_at_wealth_measure` (`total` or `spendable`) and `earliest_retirement_age` (0 = none). With a target, each
-market path retires on the day after its wealth in today's dollars first closes at or above the amount, not before
-the earliest age and at `retirement_age` at the latest ([retirement-ledger.md](retirement-ledger.md) gives the
-rule and why the calculation is exact). `wealth_target(plan)` builds the ledger's target with the CPI assumption as
+`retire_at_wealth_measure` (`total` or `spendable`), `retire_at_wealth_rule` (`either`, the default, or `both`;
+[ADR 0066](../decisions/0066-retire-at-the-target-and-the-planned-age.md)), `earliest_retirement_age` (0 = none)
+and `latest_retirement_age` (default 70). With a target, each market path retires on the day after its wealth in
+today's dollars first closes at or above the amount, inside a window of ages that the rule sets
+(`retirement_window(plan)` gives it as `(earliest, latest)`):
+
+| Rule | App wording | Earliest age | Latest age |
+| --- | --- | --- | --- |
+| `either` | *The target or the planned age* (whichever comes first) | `earliest_retirement_age` (*Not before age*; 0 = none) | `retirement_age` |
+| `both` | *The target and the planned age* (only once both are reached) | `retirement_age` | `latest_retirement_age` (*Latest age*) |
+
+A path that has not reached the target by the latest age retires on that birthday. Under `both` a path already at
+or above the target at the close before the planned birthday retires on that birthday, and one below it keeps
+working until the first close at or above it. Each rule's unused age is kept in the file and not checked; the used
+one must lie on the right side of `retirement_age`, and the app says so beside the box
+([retirement-ledger.md](retirement-ledger.md) gives the rule and why the calculation is exact). `wealth_target(plan)` builds the ledger's target with the CPI assumption as
 its growth, and `retiring_on(plan, scenario, years, day)` gives the scenario for a retirement date: the same
 scenario with the date moved and the pension starting on the later of `pension.start_age` and the date super
 becomes accessible. Compared strategies retire on the same date on each path.
 
 Each path's outcome row has `Retirement date` and `Retirement age` (whole years at the last birthday plus the
 fraction of the year to the next). With a target, `retirement_ages` gives the median age, the 10th and 90th
-percentiles and the share of paths that reached the target before the latest age; the Outcomes page shows them in
+percentiles and the share of paths that reached the target before the latest age (with `earliest`, `latest` and
+the rule); the Outcomes page shows them in
 a *When you retire* card with the share of paths retired by each age, and `retirement_age.png` shows the same
 figures. Life-event markers use the paths' median retirement date on charts across paths ("Retire at 57.8
 (median)"), a path's own date on its charts, and "Retire by" the latest age on the portfolio-only charts.
@@ -459,11 +472,19 @@ patterns and mixing eras.
 A bar that stays on screen holds the pages, the state of the results, the *Plan* menu and *Run plan*. Only the open
 page is drawn, and a finished run opens Outcomes.
 
+**Warnings and a steady page** ([ADR 0067](../decisions/0067-notes-at-the-foot-and-a-plan-page-that-holds-still.md)).
+Outcomes gathers what to bear in mind about a run (the run's notes, paths left out as unsupported and a horizon
+that stops before age 90) in a *Notes on this run* card at the foot of the page, and the line under the title says
+how many there are. The Plan page lists the plan's problems at its foot, and the bar's status reads *Plan has
+problems to fix*. A message beside an input is drawn in a placeholder that is there whether or not the message is
+(`theme.notice`), and the portfolio weights' total is one line that turns orange when it is not 100%, so a message
+appearing or going does not move the inputs after it.
+
 | Page | Contents |
 | --- | --- |
 | Plan | The inputs, in tabs You, Investments, Retirement and Assumptions |
 | Outcomes | The outcome tiers and headline figures, then tabs *Wealth*, *Risk over time*, *Spending*, *Age Pension*, *Money in and out* and *Tables* (old section 4) |
-| Paths | One path's daily ledger, in tabs *Markets, wealth and money*, *Transfers between accounts*, *Year by year* and *Event log*; or a group of paths, in tabs *Markets, wealth and money* and *Year by year* (old section 5) |
+| Paths | Opens on all paths as a group, with the median-ending path next (ADR 0067). One path's daily ledger, in tabs *Markets, wealth and money*, *Transfers between accounts*, *Year by year* and *Event log*; or a group of paths, in tabs *Markets, wealth and money* and *Year by year* (old section 5) |
 | Compare | The compared strategies' or portfolios' statistics, wealth over time and yearly flows; shown when several strategies or portfolios ran |
 | Markets | The portfolios, their history and the simulated futures (old sections 1 to 3) |
 | Method | What is modelled, its equations and its assumptions, in nine tabs (see *Method page* below); saved files |
@@ -809,8 +830,9 @@ positions them.
      - the share whose first shortfall came before super was accessible;
      - the median age at the first shortfall;
      - the share where outside money ever reached zero;
-     - a warning when the ledger stops before age 90 (`SHORT_HORIZON_AGE`):
-       the risk of ruin covers only the years simulated (ADR 0041).
+     - a note at the foot of the page when the ledger stops before age 90
+       (`SHORT_HORIZON_AGE`): the risk of ruin covers only the years
+       simulated (ADR 0041, ADR 0067).
 
      Above the ending-wealth chart, in today's dollars:
      - the share of paths ending below their starting wealth, and below half
@@ -898,8 +920,9 @@ positions them.
    - an outcome percentile table, and every path in a formatted table. The
      table is sorted from the worst ending wealth to the best and tagged with
      each path's ending-wealth percentile, `(rank + 0.5) / n x 100`.
-5. **One path in full.** The median-ending path by default.
-   - **Groups.** The picker also offers groups of paths: all calculated
+5. **One path in full, or a group.** The picker opens on all calculated
+   paths, summarised as a group; the median-ending path is the next choice.
+   - **Groups.** The picker offers groups of paths: all calculated
      paths, then the worst 1%, 5% and 10%, the middle 10% (45th to 55th
      percentile), the best 10% and the best 1%. The ranked groups are
      ranked by ending wealth, and each has at least one path. A group's

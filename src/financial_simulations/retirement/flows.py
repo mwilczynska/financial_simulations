@@ -195,11 +195,14 @@ def milestones(plan, start, end, retire=None, typical=False):
     """Retirement, super access and pension start as dated markers, with their financial-year positions.
 
     ``retire`` is the retirement date to mark when a wealth target sets it path by path (ADR 0063): one path's own
-    date, or with ``typical`` the paths' median. Without it the plan's retirement age is marked, which is the latest
-    age when the plan has a target.
+    date, or with ``typical`` the paths' median. Without it the latest retirement age is marked: the plan's
+    retirement age, or with a target the latest age of its window (``plan.retirement_window``).
     """
+    from financial_simulations.retirement.plan import retirement_window
+
     born = plan["person"]["date_of_birth"]
-    planned, age = birthday(born, plan["person"]["retirement_age"]), plan["person"]["retirement_age"]
+    age = retirement_window(plan)[1]
+    planned = birthday(born, age)
     targeted = bool(plan["person"].get("retire_at_wealth"))
     if retire is None:
         retire, label = planned, f"Retire {'by' if targeted else 'at'} {age}"

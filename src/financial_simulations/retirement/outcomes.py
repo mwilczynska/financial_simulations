@@ -104,16 +104,20 @@ def retirement_ages(plan: dict, paths: pd.DataFrame) -> dict | None:
     """With a wealth target (ADR 0063): when the calculated paths retired; ``None`` for a plan without one.
 
     ``ages`` are the paths' retirement ages in ascending order; ``reached`` is the share of paths whose target was
-    reached before the latest age (``latest``, the plan's retirement age).
+    reached before the latest age (``latest``). ``earliest`` is the first age the target may retire them at (0 for
+    none) and ``rule`` how the target and the planned age combine (``plan.retirement_window``, ADR 0066).
     """
+    from financial_simulations.retirement.plan import retirement_window
+
     if not plan["person"].get("retire_at_wealth") or "Retirement age" not in paths:
         return None
     ages = np.sort(paths.loc[paths["Status"] != "unsupported", "Retirement age"].dropna().to_numpy(dtype=float))
     if not len(ages):
         return None
-    latest = plan["person"]["retirement_age"]
+    earliest, latest = retirement_window(plan)
     return {"ages": ages, "median": float(np.median(ages)), "P10": float(np.quantile(ages, 0.1)),
             "P90": float(np.quantile(ages, 0.9)), "reached": float((ages < latest).mean()), "latest": latest,
+            "earliest": earliest, "rule": plan["person"].get("retire_at_wealth_rule", "either"),
             "target": plan["person"]["retire_at_wealth"],
             "measure": plan["person"].get("retire_at_wealth_measure", "total")}
 

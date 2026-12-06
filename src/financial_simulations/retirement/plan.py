@@ -47,6 +47,9 @@ SAVING = ("surplus", "fixed")
 SPENDING_RULES = ("fixed", "guyton_klinger", "vanguard", "percent")
 RETIREMENT_START = ("same", "amount", "percent")
 WEALTH_MEASURES = ("total", "spendable")
+# How a wealth target and the planned retirement age combine (ADR 0066): retire at whichever comes first, or only
+# once both have been reached.
+RETIREMENT_RULES = ("either", "both")
 # Portfolios compared on the same market paths (ADR 0064): the plan's own and up to five others, each drawn in its
 # own colour. The plan's own is called ``plan.portfolio_name``.
 MAX_PORTFOLIOS = 6
@@ -172,7 +175,8 @@ def normalize_plan(raw: dict) -> dict:
     home = section("home")
     allowed = {"plan": {"name", "start_date", "years", "portfolio_name", "portfolio"},
                "person": {"date_of_birth", "retirement_age", "private_hospital_cover", "homeowner", "other_assets",
-                          "weekly_rent", "retire_at_wealth", "retire_at_wealth_measure", "earliest_retirement_age"},
+                          "weekly_rent", "retire_at_wealth", "retire_at_wealth_measure", "earliest_retirement_age",
+                          "retire_at_wealth_rule", "latest_retirement_age"},
                "employment": {"annual_salary", "salary_sacrifice_per_year", "salary_sacrifice_percent", "salary_indexed",
                               "first_payday"},
                "outside": {"cash", "cash_buffer", "investment_balance", "opening_cost_base", "opening_acquired", "weights",
@@ -216,8 +220,20 @@ def normalize_plan(raw: dict) -> dict:
                       "retire_at_wealth_measure": c.choice(person, "retire_at_wealth_measure", "person", "total",
                                                            WEALTH_MEASURES),
                       "earliest_retirement_age": c.number(person, "earliest_retirement_age", "person", 0, low=0, high=80,
-                                                          integer=True)}
-    if plan["person"]["earliest_retirement_age"] > plan["person"]["retirement_age"]:
+                                                          integer=True),
+                      # "either" retires at the target or retirement_age, whichever comes first; "both" (ADR 0066) only
+                      # once both are reached, so retirement_age is the earliest and latest_retirement_age the latest.
+                      "retire_at_wealth_rule": c.choice(person, "retire_at_wealth_rule", "person", "either",
+                                                        RETIREMENT_RULES),
+                      "latest_retirement_age": c.number(person, "latest_retirement_age", "person", 70, low=18, high=80,
+                                                        integer=True)}
+    # The bounds matter only with a target; without one the app greys them out, so they are not checked.
+    bounds = plan["person"]
+    if bounds["retire_at_wealth"] and bounds["retire_at_wealth_rule"] == "both":
+        if bounds["latest_retirement_age"] < bounds["retirement_age"]:
+            c.problems.append("person.latest_retirement_age: cannot be before person.retirement_age, the earliest age "
+                              "when retire_at_wealth_rule is \"both\"")
+    elif bounds["retire_at_wealth"] and bounds["earliest_retirement_age"] > bounds["retirement_age"]:
         c.problems.append("person.earliest_retirement_age: cannot be after person.retirement_age, the latest age")
     plan["employment"] = {"annual_salary": c.number(employment, "annual_salary", "employment", 0.0, low=0, high=1e8),
                           "salary_sacrifice_per_year": c.number(employment, "salary_sacrifice_per_year", "employment", 0.0, low=0, high=1e7),
@@ -587,7 +603,7 @@ def build_inputs(plan: dict, *, market=None, returns=None):
         notes.append("This reference path uses each ticker's full-sample CAGR at a constant calendar-day rate.")
     path = MarketPath(dates, tuple(names), returns, "AUD")
     person = Person(plan["person"]["date_of_birth"],
-                    retirement_date=birthday(plan["person"]["date_of_birth"], plan["person"]["retirement_age"]),
+                    retirement_date=birthday(plan["person"]["date_of_birth"], retirement_window(plan)[1]),
                     private_hospital_cover=plan["person"]["private_hospital_cover"], homeowner=plan["person"]["homeowner"],
                     other_assets=plan["person"]["other_assets"])
     employment = None
@@ -602,11 +618,10 @@ def build_inputs(plan: dict, *, market=None, returns=None):
     target = wealth_target(plan)
     if target is not None:
         measure = "total wealth" if target.measure == "total" else "spendable wealth (without an investment property)"
+        earliest, latest = retirement_window(plan)
         notes.append(f"Retirement is the day after {measure} first closes at or above {target.amount:,.0f} dollars "
                      "(today's dollars), found on each market path separately"
-                     + (f", not before age {plan['person']['earliest_retirement_age']}"
-                        if plan["person"]["earliest_retirement_age"] else "")
-                     + f" and no later than age {plan['person']['retirement_age']}.")
+                     + (f", not before age {earliest}" if earliest else "") + f" and no later than age {latest}.")
     if pension is not None and pension.commence > max(start, birthday(person.born, int(plan["pension"]["start_age"]))):
         # A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032).
         if target is None:
@@ -686,16 +701,32 @@ def _pension(plan: dict, person: Person, start: date, years: dict):
     return Pension(max(requested, access), None if plan["pension"]["transfer_all"] else plan["pension"]["amount"]), access
 
 
+def retirement_window(plan: dict) -> tuple[int, int]:
+    """The earliest and latest ages retirement may fall on, as ``(earliest, latest)``; an earliest of 0 is none.
+
+    Without a wealth target the person retires at ``retirement_age``, the latest. With one (ADR 0063) under the
+    ``either`` rule the target retires them from ``earliest_retirement_age`` and ``retirement_age`` is the latest;
+    under ``both`` (ADR 0066) the target retires them from ``retirement_age`` and ``latest_retirement_age`` is the
+    latest.
+    """
+    person = plan["person"]
+    if not person.get("retire_at_wealth"):
+        return 0, person["retirement_age"]
+    if person.get("retire_at_wealth_rule", "either") == "both":
+        return person["retirement_age"], person.get("latest_retirement_age", 70)
+    return person.get("earliest_retirement_age", 0), person["retirement_age"]
+
+
 def wealth_target(plan: dict) -> WealthTarget | None:
     """The plan's wealth target for retirement (ADR 0063), or ``None`` when it retires at ``retirement_age`` only.
 
     The amount is in today's dollars, so the target rises with the inflation assumption by exact days, as balances
-    are deflated for reporting (``real.stock_deflator``).
+    are deflated for reporting (``real.stock_deflator``). Its window is ``retirement_window``.
     """
     person = plan["person"]
     if not person.get("retire_at_wealth"):
         return None
-    earliest = person.get("earliest_retirement_age")
+    earliest = retirement_window(plan)[0]
     return WealthTarget(person["retire_at_wealth"], plan["assumptions"]["cpi_annual"],
                         person.get("retire_at_wealth_measure", "total"),
                         birthday(person["date_of_birth"], earliest) if earliest else None)
