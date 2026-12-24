@@ -29,6 +29,15 @@ HOUSEHOLD = (("salary", "Take-home salary", 1), ("employer_contributions", "Supe
              ("property_growth", "Property value growth", 1))
 
 
+# A couple's take-home pay is two flows, so that one person's retirement shows. Everything else is the household's.
+OWN_SALARIES = (("salary_you", "Take-home salary: you", 1), ("salary_partner", "Take-home salary: partner", 1))
+
+
+def household_rows(daily: pd.DataFrame) -> tuple:
+    """``HOUSEHOLD`` for a ledger's frame: a couple's has each person's salary in place of the total."""
+    return HOUSEHOLD if "salary_partner" not in daily else (*OWN_SALARIES, *HOUSEHOLD[1:])
+
+
 TAXES = ("Income tax", "Contributions tax", "Super fund tax", "Division 296 tax")
 TAX = "Tax"
 PROPERTY_FLOWS = ("Rent", "Property costs", "Investment loan interest", "Property value growth")
@@ -99,9 +108,9 @@ def yearly_flows(daily: pd.DataFrame, inflation: bool = False) -> list:
     """
     if not daily.index.is_monotonic_increasing:
         raise ValueError("The daily frame must be in date order.")
-    total = daily["total"].to_numpy()
-    columns = [(daily[column].to_numpy(dtype=float), label, sign) for column, label, sign in HOUSEHOLD if column in daily]
-    absent = [label for column, label, _ in HOUSEHOLD if column not in daily]
+    total, rows = daily["total"].to_numpy(), household_rows(daily)
+    columns = [(daily[column].to_numpy(dtype=float), label, sign) for column, label, sign in rows if column in daily]
+    absent = [label for column, label, _ in rows if column not in daily]
     years = []
     for year, begin, end in year_spans(daily.index):
         sums = [(_total(values[begin:end]), label, sign) for values, label, sign in columns]
@@ -113,7 +122,7 @@ def yearly_flows(daily: pd.DataFrame, inflation: bool = False) -> list:
         closing = float(total[end - 1])
         flows = {label: sign * float(value) for value, label, sign in sums}
         flows.update({label: 0.0 for label in absent})
-        flows = {label: flows[label] for _, label, _ in HOUSEHOLD}
+        flows = {label: flows[label] for _, label, _ in rows}
         if inflation:
             flows["Inflation"] = closing - opening - float(sum(sign * value for value, _, sign in sums))
         years.append({"FY ending": year, "Opening": opening, "Closing": closing, "Days": end - begin, "flows": flows})
@@ -135,8 +144,12 @@ def household_flows(daily: pd.DataFrame, inflation: bool = False) -> pd.DataFram
 
 
 def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """Money into (+) and out of (−) outside investments, super accumulation and the pension, by financial year."""
+    """Money into (+) and out of (−) outside investments, super accumulation and the pension, by financial year.
+
+    A couple's accounts are each person's own, named ``Super (accumulation): you``, and the joint portfolio.
+    """
     rows = []
+    couple = "salary_partner" in daily
 
     def add(day, account, label, amount):
         if abs(amount) > 1e-9:
@@ -145,12 +158,15 @@ def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
     yearly = daily.groupby(_financial_years(daily.index)).sum(numeric_only=True)
     for year, values in yearly.iterrows():
         d = date(int(year), 6, 30)
-        add(d, "Super (accumulation)", "Contributions after 15% tax", values["employer_contributions"] - values["contributions_tax"])
-        add(d, "Super (accumulation)", "Fund tax", -values["fund_tax"])
-        add(d, "Super (accumulation)", "Lump sums withdrawn", -values["lump_sums"])
-        add(d, "Account-based pension", "Pension payments", -values["pension_payments"])
-        if "division_296" in values:
-            add(d, "Super (accumulation)", "Division 296 tax released", -values["division_296"])
+        for own in ("_you", "_partner") if couple else ("",):
+            whose = own.replace("_", ": ")
+            add(d, f"Super (accumulation){whose}", "Contributions after 15% tax",
+                values[f"employer_contributions{own}"] - values[f"contributions_tax{own}"])
+            add(d, f"Super (accumulation){whose}", "Fund tax", -values[f"fund_tax{own}"])
+            add(d, f"Super (accumulation){whose}", "Lump sums withdrawn", -values[f"lump_sums{own}"])
+            add(d, f"Account-based pension{whose}", "Pension payments", -values[f"pension_payments{own}"])
+            if "division_296" in values:
+                add(d, f"Super (accumulation){whose}", "Division 296 tax released", -values[f"division_296{own}"])
         if "mortgage_repaid" in values:
             # The loan as an account: interest adds to what is owed; repayments (required and extra, less any redrawn)
             # reduce it.
@@ -168,27 +184,49 @@ def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
                   | ((kind == "sale") & (purpose == "withdrawal"))
                   | kind.isin(("pension_commencement", "non_concessional_contribution")))
         chosen = events.loc[wanted]
-        for when, event, amount in zip(chosen["date"], chosen["event"], chosen["amount"]):
+        owners = [f": {owner}" for owner in chosen["owner"].tolist()] if couple else [""] * len(chosen)
+        for when, event, amount, whose in zip(chosen["date"].tolist(), chosen["event"].tolist(), chosen["amount"].tolist(), owners):
             d = when if isinstance(when, date) else pd.Timestamp(when).date()
             if event == "buy":
-                add(d, "Outside investments", "Savings invested", amount)
+                add(d, f"Outside investments{whose}", "Savings invested", amount)
             elif event == "sale":
-                add(d, "Outside investments", "Sold to pay spending or tax", -amount)
+                add(d, f"Outside investments{whose}", "Sold to pay spending or tax", -amount)
             elif event == "pension_commencement":
-                add(d, "Super (accumulation)", "Moved to pension", -amount)
-                add(d, "Account-based pension", "Moved from super", amount)
+                add(d, f"Super (accumulation){whose}", "Moved to pension", -amount)
+                add(d, f"Account-based pension{whose}", "Moved from super", amount)
             else:
-                add(d, "Super (accumulation)", "Non-concessional contributions", amount)
+                add(d, f"Super (accumulation){whose}", "Non-concessional contributions", amount)
     frame = pd.DataFrame(rows, columns=["FY ending", "Account", "Flow", "AUD"])
     return frame.groupby(["FY ending", "Account", "Flow"], as_index=False)["AUD"].sum()
 
 
-def median_retirement(plan, retirement_paths) -> date | None:
-    """With a wealth target (ADR 0063), the middle retirement date of the paths (one path's own date); else None."""
-    if not plan["person"].get("retire_at_wealth") or "Retirement date" not in retirement_paths:
+def _middle(days) -> date | None:
+    ordered = sorted(date.fromisoformat(day).toordinal() for day in days.dropna())
+    return date.fromordinal(ordered[(len(ordered) - 1) // 2]) if ordered else None
+
+
+def median_retirement(plan, retirement_paths) -> date | dict | None:
+    """With a wealth target (ADR 0063), the middle retirement date of the paths (one path's own date); else None.
+
+    For a couple, each person's own middle date by ``you`` and ``partner``.
+    """
+    from financial_simulations.retirement.couples import PEOPLE, own
+    from financial_simulations.retirement.plan import has_target, is_couple
+
+    if not has_target(plan) or "Retirement date" not in retirement_paths:
         return None
-    days = sorted(date.fromisoformat(day).toordinal() for day in retirement_paths["Retirement date"].dropna())
-    return date.fromordinal(days[(len(days) - 1) // 2]) if days else None
+    if is_couple(plan):
+        return {who: _middle(retirement_paths[own("Retirement date", who)]) for who in PEOPLE}
+    return _middle(retirement_paths["Retirement date"])
+
+
+def path_retirement(plan, result) -> date | dict | None:
+    """One ledger's retirement date for its chart markers: a couple's by ``you`` and ``partner``."""
+    from financial_simulations.retirement.plan import is_couple
+
+    if not is_couple(plan):
+        return result.retirement_date
+    return {"you": result.retirement_date, "partner": result.partner_retirement_date}
 
 
 def milestones(plan, start, end, retire=None, typical=False):
@@ -196,23 +234,39 @@ def milestones(plan, start, end, retire=None, typical=False):
 
     ``retire`` is the retirement date to mark when a wealth target sets it path by path (ADR 0063): one path's own
     date, or with ``typical`` the paths' median. Without it the latest retirement age is marked: the plan's
-    retirement age, or with a target the latest age of its window (``plan.retirement_window``).
+    retirement age, or with a target the latest age of its window (``plan.retirement_window``). A couple's markers name
+    the person, and ``retire`` holds a date for each (``median_retirement``, ``path_retirement``); someone without a
+    salary has no retirement marker.
     """
-    from financial_simulations.retirement.plan import retirement_window
+    from financial_simulations.retirement.couples import PEOPLE, verb
+    from financial_simulations.retirement.plan import holders, is_couple, people_names, retirement_window, whose
 
-    born = plan["person"]["date_of_birth"]
-    age = retirement_window(plan)[1]
-    planned = birthday(born, age)
-    targeted = bool(plan["person"].get("retire_at_wealth"))
-    if retire is None:
-        retire, label = planned, f"Retire {'by' if targeted else 'at'} {age}"
-    else:
-        label = (f"Retire at {age}" if retire == planned else f"Retire at {exact_age(born, retire):.1f}") + (
-            " (median)" if typical and targeted else "")
-    events = {retire: [label]}
-    events.setdefault(access_date(born, load_ruleset("2026-27"), retire), []).append("Super accessible")
-    if plan["pension"]["start_age"]:
-        events.setdefault(max(start, birthday(born, int(plan["pension"]["start_age"]))), []).append("Pension starts")
+    couple = is_couple(plan)
+    events = {}
+    for who, holder, name in zip(PEOPLE, holders(plan), people_names(plan)):
+        born = holder["person"]["date_of_birth"]
+        age = retirement_window(holder)[1]
+        planned = birthday(born, age)
+        targeted = bool(holder["person"].get("retire_at_wealth"))
+        when = retire.get(who) if isinstance(retire, dict) else retire
+        if when is None:
+            when, label = planned, f"{'by' if targeted else 'at'} {age}"
+        else:
+            label = (f"at {age}" if when == planned else f"at {exact_age(born, when):.1f}") + (
+                " (median)" if typical and targeted else "")
+        own = {}  # this person's events by day, in the order they are named
+        if not couple or holder["employment"]["annual_salary"] > 0:
+            own[when] = [f"{verb(name, 'retire', 'retires') if couple else 'Retire'} {label}"]
+        access = access_date(born, load_ruleset("2026-27"), when)
+        own.setdefault(access, []).append(f"{whose(name)} super accessible" if couple else "Super accessible")
+        if holder["pension"]["start_age"]:
+            # A pension asked for before super can be reached starts on the access date (ADR 0032).
+            own.setdefault(max(start, access, birthday(born, int(holder["pension"]["start_age"]))), []).append(
+                f"{whose(name)} pension starts" if couple else "Pension starts")
+        for day, labels in own.items():
+            if couple and len(labels) > 1:  # the name once: "Sam retires at 60, super accessible, pension starts"
+                labels = [", ".join([labels[0], *(text.removeprefix(f"{whose(name)} ") for text in labels[1:])])]
+            events.setdefault(day, []).extend(labels)
     rows = []
     for i, (day, labels) in enumerate(sorted((d, l) for d, l in events.items() if start < d <= end)):
         fy_end = day.year + (day.month >= 7)

@@ -16,12 +16,16 @@ import pandas as pd
 import streamlit as st
 
 from financial_simulations.markets.calendar import observations_per_year
+from financial_simulations.retirement.couples import earner_count
+from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, accounts, called, holders, is_are, is_couple,
+                                                   joint_used, people_names)
 from financial_simulations.retirement.real import year_deflator
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.age_pension import FORTNIGHTS, maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
 from financial_simulations.rules.au.superannuation import age_on, preservation_age
+from financial_simulations.rules.au.tax import seniors_threshold
 from financial_simulations.ui.results import compared_portfolios, header
 from financial_simulations.ui.theme import card
 
@@ -44,6 +48,19 @@ def projected_rules(plan: dict, through: str) -> dict:
     """The rule sets the ledger used, 2026-27 to ``through``, rebuilt from the plan's CPI and wage assumptions."""
     assumptions = ProjectionAssumptions(plan["assumptions"]["cpi_annual"], plan["assumptions"]["wage_growth_annual"])
     return project_rulesets(load_ruleset("2026-27"), through, assumptions)
+
+
+def saved_each_year(plan: dict) -> float:
+    """The fixed amount a plan invests outside super each year, over every portfolio."""
+    amounts = [holder["outside"]["contribution_per_year"] for holder in holders(plan)]
+    return sum(amounts) + (plan["joint"]["contribution_per_year"] if is_couple(plan) else 0.0)
+
+
+def rebalanced(plan: dict, kind: str) -> str:
+    """How often the outside or the super portfolios are rebalanced; a couple's can differ."""
+    ways = {account["rebalance"] for account in accounts(plan) if account["kind"] == kind}
+    return ("as set for each portfolio" if len(ways) > 1 else
+            "every January" if ways == {"annual"} else "never (buy and hold)")
 
 
 def _plain(value) -> str:
@@ -76,11 +93,28 @@ def markdown_table(frame: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-def projection_table(rules: dict, start, cpi: float, homeowner: bool) -> str:
+def projection_table(rules: dict, start, cpi: float, homeowner: bool, couple: bool = False) -> str:
     """The thresholds that matter most to results: their value now, in the last year, and that in today's dollars."""
     first, last = next(iter(rules.values())), list(rules.values())[-1]
     prices = year_deflator(int(last.financial_year[:4]) + 1, start, cpi)
     limit = "homeowner" if homeowner else "non_homeowner"
+    if couple:
+        pension = [
+            ("Full Age Pension for the two of you, a year", lambda r: 2 * FORTNIGHTS * maximum_rate(r, couple=True),
+             "Basic rate with wage growth; supplement with CPI; energy supplement fixed"),
+            ("Age Pension assets limit, combined", lambda r: r["couple_age_pension_limits"][limit], "CPI"),
+            ("Deeming threshold, combined", lambda r: r["couple_age_pension_limits"]["deeming_threshold"],
+             "CPI; the deeming rates stay as they are"),
+            ("Medicare levy family threshold", lambda r: r["medicare_family_threshold"]["ordinary"],
+             "Set by Parliament each year; held at the latest published value"),
+        ]
+    else:
+        pension = [
+            ("Full Age Pension, a year", lambda r: FORTNIGHTS * maximum_rate(r),
+             "Basic rate with wage growth; supplement with CPI; energy supplement fixed"),
+            ("Age Pension assets limit", lambda r: r["age_pension_assets_test"][limit], "CPI"),
+            ("Deeming threshold", lambda r: r["deeming"]["threshold"], "CPI; the deeming rates stay as they are"),
+        ]
     rows = [
         ("Top of the tax-free band", lambda r: r["resident_tax_thresholds"][0], "Fixed in dollars: the law has no indexation"),
         ("Start of the top tax rate", lambda r: r["resident_tax_thresholds"][-1], "Fixed in dollars"),
@@ -90,10 +124,7 @@ def projection_table(rules: dict, start, cpi: float, homeowner: bool) -> str:
         ("Concessional contributions cap", lambda r: r["concessional_cap"], "Wage growth, in \\$2,500 steps"),
         ("Transfer balance cap", lambda r: r["transfer_balance_cap"], "CPI, in \\$100,000 steps"),
         ("Division 296 threshold", lambda r: r["division_296"]["large_balance"], "CPI, in \\$150,000 steps"),
-        ("Full Age Pension, a year", lambda r: FORTNIGHTS * maximum_rate(r),
-         "Basic rate with wage growth; supplement with CPI; energy supplement fixed"),
-        ("Age Pension assets limit", lambda r: r["age_pension_assets_test"][limit], "CPI"),
-        ("Deeming threshold", lambda r: r["deeming"]["threshold"], "CPI; the deeming rates stay as they are"),
+        *pension,
     ]
     head = (f"| Rule | {first.financial_year} | {last.financial_year} | {last.financial_year}, today's dollars | "
             "How later years are set |")
@@ -116,6 +147,84 @@ def bracket_table(rules: dict) -> str:
         lines.append(f"| {band} | {first['resident_tax_rates'][i]:.0%} |"
                      + (f" {later['resident_tax_rates'][i]:.0%} |" if later else ""))
     return "\n".join(lines)
+
+
+# The wording that differs between one person's page and a couple's: ``[[name]]`` in the texts below.
+SINGLE_WORDS = {
+    "whose_money": "One Australian tax resident's money",
+    "lives": "every path runs to the same end date",
+    "couple_ledger": "", "couple_tax": "", "stage_spending": "",
+    "first_tab": "You", "once_retired": "From the retirement date",
+    "pension_who": "From age 67 the single Age Pension is assessed every fortnight on the previous day's closing balances:",
+    "both": "", "assessed_super": "cash, outside investments and all super, which counts from Age Pension age",
+    "sapto_basis": "These are the latest published amounts (2025-26), held\nunchanged.",
+    "pension_kind": "**One single person** at normal rates. No couple rates, Rent Assistance, concession cards or gifting rules.",
+    "full_year": "",
+    "household_row": "| One person, taxed and means-tested as single | | A couple's tax, super caps and Age Pension differ materially |",
+}
+
+
+def couple_words(plan: dict, first, ages: list) -> dict:
+    """``SINGLE_WORDS`` for a couple, with this plan's names and figures."""
+    names, spending = people_names(plan), plan["spending"]
+    both_work = earner_count(plan) == 2
+    between = (f"{money(spending['one_retired_annual'])} a year in today's dollars" if spending["one_retired"] == "amount"
+               else "the same as now")
+    estate, offset = plan["investment_property"], first["couple_sapto"]
+    owned = (f"{names[0]} {estate['owned_share']:.0%}, {names[1]} {1 - estate['owned_share']:.0%}" if estate["value"] > 0
+             else "none in this plan")
+    share = plan["joint"]["saving_share"]
+    return {
+        "whose_money": "Two Australian tax residents' money, as one household,",
+        "lives": "you both live to the same end date on every path",
+        "ages_end": f"ages {ages[0]} and {ages[1]}",
+        "couple_ledger": ("For a couple the ledger holds super, pensions and tax years for each of you, and an outside portfolio "
+                          "for each owner; cash, loans and property are the household's (*The two of you*).\n"),
+        "couple_tax": ("\n**Each of you has your own return** on your own income and half of any joint income. The seniors offset, "
+                       "the Medicare levy reduction and the surcharge look at the two of you together (*The two of you*).\n"),
+        "stage_spending": (" For a couple *retirement* here is the day the second of you stops work"
+                           + (f"; from the first retirement until then spending is {between}." if both_work else ".")),
+        "first_tab": "You both", "once_retired": "Once you have both retired",
+        "pension_who": ("From the fortnight after the older of you turns 67 your Age Pension is assessed every fortnight on the "
+                        "previous day's closing balances. The formula and amounts are for the two of you together. Each of you who "
+                        "has turned 67 is paid half of the result, and one of you is paid alone until the other turns 67:"),
+        "both": " for the two of you",
+        "assessed_super": ("cash, outside investments, pensions, and the super of whoever has turned 67; super that a partner under "
+                           "67 has not started drawing as a pension is left out"),
+        "sapto_basis": ("Each of you has your own offset. The regulations work the threshold out from the offset and the year's tax "
+                        "rates, test entitlement on half of your combined income, and pass on to the other what one of you cannot "
+                        "use."),
+        "pension_kind": ("**A couple living together**, at the partnered rates. No rates for couples separated by illness, Rent "
+                         "Assistance, concession cards or gifting rules."),
+        "full_year": " (one person's until the younger of you turns 67)",
+        "household_row": (
+            "| You stay together, and both live to the end date | To [[ages_end]] | Leaves out the years one of you may be alone: "
+            "spending would fall, but so would the Age Pension and the use of two tax scales. Direction unclear |\n"
+            "| One cash account, one budget and one spending strategy | | Leaves out separate finances or agreements about who pays |\n"
+            "| Savings follow whoever earned them; sales come from every portfolio in proportion | | **Cautious** on tax: a couple "
+            "can choose to invest in the name of whoever pays less tax, or sell theirs first |"
+        ).replace("[[ages_end]]", f"ages {ages[0]} and {ages[1]}"),
+        # Figures the texts quote with other values for a couple.
+        "pension_fortnight": f"\\${2 * maximum_rate(first, couple=True):,.2f}",
+        "sapto": money(offset["maximum"]), "sapto_from": money(seniors_threshold(offset["maximum"], first)),
+        "sapto_out": money(seniors_threshold(offset["maximum"], first) + offset["maximum"] / offset["taper"]),
+        # The figures of the couple's own tab.
+        "you": names[0], "partner": names[1], "you_are": f"{is_are(names[0])} {ages[0]}",
+        "partner_is": f"{is_are(called(names[1]))} {ages[1]}",
+        "minimum_buy": money(COUPLE_MINIMUM_INVESTMENT), "owned": owned,
+        "joint": (("In this plan it is used" + (f", and {share:.0%} of savings go to it" if share else "") + ".")
+                  if joint_used(plan) else "This plan has none."),
+        "between": between if both_work else "not a stage of this plan: only one of you has a salary" if earner_count(plan)
+        else "not a stage of this plan: neither of you has a salary",
+        "spending_now": money(spending["annual"]),
+        "family_lower": money(first["medicare_family_threshold"]["ordinary"]),
+        "family_seniors": money(first["medicare_family_threshold"]["sapto"]),
+        "family_surcharge": money(first["mls_family_thresholds"][0]),
+        "half_cut_out": money(seniors_threshold(offset["maximum"], first) + offset["maximum"] / offset["taper"]),
+        "cover": "held" if plan["person"]["private_hospital_cover"] else "not held",
+        "pension_each": f"\\${maximum_rate(first, couple=True):,.2f}", "pension_single": f"\\${maximum_rate(first):,.2f}",
+        "concessional": money(first["concessional_cap"]),
+    }
 
 
 def facts(run) -> dict:
@@ -141,14 +250,22 @@ def facts(run) -> dict:
     last_prices = year_deflator(int(last.financial_year[:4]) + 1, start, cpi)
     pension, assets_test = first["age_pension_rate"], first["age_pension_assets_test"]
     income_test, deeming, sapto, lito = first["age_pension_income_test"], first["deeming"], first["sapto"], first["lito"]
-    homeowner, born = plan["person"]["homeowner"], date.fromisoformat(plan["person"]["date_of_birth"])
+    homeowner, couple = plan["person"]["homeowner"], is_couple(plan)
+    births = [date.fromisoformat(holder["person"]["date_of_birth"]) for holder in holders(plan)]
+    ages = [age_on(born, end) for born in births]
     opening_year = start.year if start.month >= 7 else start.year - 1
-    limit = assets_test["homeowner" if homeowner else "non_homeowner"]
+    # The Age Pension's limits and full rate: one person's, or a couple's together.
+    tested = first["couple_age_pension_limits"] if couple else {**assets_test, "free_area": income_test["free_area"],
+                                                                "deeming_threshold": deeming["threshold"]}
+    rate = first["couple_age_pension_rate"] if couple else pension
+    full = lambda rules: maximum_rate(rules, couple=couple) * (2 if couple else 1)
+    limit = tested["homeowner" if homeowner else "non_homeowner"]
     taper = assets_test["taper_per_1000"] * FORTNIGHTS / 1000
     spending = plan["spending"]
     start_rule = {"same": "the same as before retirement",
                   "amount": f"{money(spending.get('retirement_annual', 0))} a year in today's dollars",
-                  "percent": f"{percent(spending['retirement_percent'])} of spendable wealth on the retirement date"}
+                  "percent": f"{percent(spending['retirement_percent'])} of spendable wealth on "
+                             + ("the day the second of you retires" if couple else "the retirement date")}
     estate, loan, home = plan["investment_property"], plan["mortgage"], plan["home"]
     holdings = [f"a home loan of {money(loan['balance'])}" if loan["balance"] > 0 else "",
                 f"a home valued at {money(home['value'])}" if home["value"] > 0 else "",
@@ -175,7 +292,7 @@ def facts(run) -> dict:
             "risk and any difference in average return from the exchange rate. Direction unclear |"),
         "franking": f"franked share {franked}" if franked else "no franking credits",
         "start": f"{start:%d %B %Y}", "end": f"{end:%d %B %Y}", "years": f"{years:.0f}",
-        "age_end": age_on(born, end), "preservation": preservation_age(born, first),
+        "ages_end": f"age {ages[0]}", "preservation": preservation_age(births[0], first),
         "tickers": len(plan["assets"]), "rows": f"{rows:,}", "first": market.manifest["common_first"],
         "last": market.manifest["common_last"], "history_years": f"{history_years:.0f}",
         "paths": f"{paths:,}", "ledgers": f"{ledgers:,}",
@@ -202,10 +319,10 @@ def facts(run) -> dict:
         "realised": percent(plan["super"]["realised_gains"], 0),
         "nominal_million": money(1e6 / (1 + cpi) ** 20), "start_iso": plan["plan"]["start_date"],
         "yields": yields,
-        "outside_rebalance": "every January" if plan["outside"]["rebalance"] == "annual" else "never (buy and hold)",
-        "super_rebalance": "every January" if plan["super"]["rebalance"] == "annual" else "never (buy and hold)",
-        "saving": ("all cash above the buffer" if plan["outside"]["saving"] == "surplus"
-                   else f"{money(plan['outside']['contribution_per_year'])} a year, as far as cash above the buffer allows"),
+        "outside_rebalance": rebalanced(plan, "outside"), "super_rebalance": rebalanced(plan, "super"),
+        "saving": (("all cash above the buffer" + (f", once there is {money(COUPLE_MINIMUM_INVESTMENT)} of it" if couple else ""))
+                   if plan["outside"]["saving"] == "surplus"
+                   else f"{money(saved_each_year(plan))} a year, as far as cash above the buffer allows"),
         "start_rule": start_rule[spending["retirement"]],
         "real_change": percent(spending["real_change"]), "band": percent(spending["guardrail_band"], 0),
         "step": percent(spending["guardrail_step"], 0), "ceiling": percent(spending["ceiling"]),
@@ -214,7 +331,7 @@ def facts(run) -> dict:
                    " and ".join(part for part in (f"a minimum of {money(spending['minimum'])}" if spending["minimum"] else "",
                                                   f"a maximum of {money(spending['maximum'])}" if spending["maximum"] else "")
                                 if part) + " a year in today's dollars"),
-        "brackets": bracket_table(rules), "projection": projection_table(rules, start, cpi, homeowner),
+        "brackets": bracket_table(rules), "projection": projection_table(rules, start, cpi, homeowner, couple),
         "first_fy": first.financial_year, "last_fy": last.financial_year,
         "creep": percent(1 / last_prices, 0), "creep_years": int(last.financial_year[:4]) - opening_year,
         "cap": money(first["concessional_cap"]), "transfer_cap": money(first["transfer_balance_cap"]),
@@ -222,15 +339,16 @@ def facts(run) -> dict:
         "sg": percent(first["super_guarantee_rate"], 0), "lito": money(lito["maximum"]), "lito_out": money(lito["cut_out"]),
         "medicare_lower": money(first["medicare_low_income_lower"]),
         "division_293": money(first["division_293"]["threshold"]),
-        "pension_fortnight": f"\\${maximum_rate(first):,.2f}", "pension_year": money(FORTNIGHTS * maximum_rate(first)),
-        "pension_last": money(FORTNIGHTS * maximum_rate(last) / last_prices),
-        "limit": money(limit), "tenure": "a homeowner" if homeowner else "a non-homeowner",
-        "cut_off": money(round(limit + maximum_rate(first) / assets_test["taper_per_1000"] * 1000, -3)),
+        "pension_fortnight": f"\\${maximum_rate(first):,.2f}", "pension_year": money(FORTNIGHTS * full(first)),
+        "pension_last": money(FORTNIGHTS * full(last) / last_prices),
+        "limit": money(limit), "tenure": (("a couple who own their home" if homeowner else "a couple who do not own a home") if couple
+                                          else "a homeowner" if homeowner else "a non-homeowner"),
+        "cut_off": money(round(limit + full(first) / assets_test["taper_per_1000"] * 1000, -3)),
         "taper": percent(taper), "taper_dollars": f"\\${assets_test['taper_per_1000']:,.0f}",
-        "free_area": money(income_test["free_area"]), "deeming_threshold": money(deeming["threshold"]),
+        "free_area": money(tested["free_area"]), "deeming_threshold": money(tested["deeming_threshold"]),
         "deeming_low": percent(deeming["lower_rate"], 2), "deeming_high": percent(deeming["upper_rate"], 2),
         "income_taper": percent(income_test["taper"] * deeming["upper_rate"]),
-        "taxable_share": percent((pension["basic"] + pension["supplement_taxable"]) / maximum_rate(first)),
+        "taxable_share": percent((rate["basic"] + rate["supplement_taxable"]) / maximum_rate(first, couple=couple)),
         "sapto": money(sapto["maximum"]), "sapto_from": money(sapto["shade_out"]), "sapto_out": money(sapto["cut_out"]),
         "other_assets": money(plan["person"]["other_assets"]),
         "holdings": ("This plan has " + ", ".join(holdings) + "." if holdings else
@@ -240,13 +358,14 @@ def facts(run) -> dict:
         "loss_rule": ("reduces tax on other income (negative gearing)" if estate["losses_offset_salary"]
                       else "is carried forward against later rent"),
         "home_growth": percent(home["growth"]), "home_costs": percent(home["running_costs"]),
+        **(couple_words(plan, first, ages) if couple else SINGLE_WORDS),
     }
 
 
 OVERVIEW = r"""
 #### What is modelled
 
-One Australian tax resident's money from [[start]] to [[end]] ([[years]] years, to age [[age_end]]), one calendar day
+[[whose_money]] from [[start]] to [[end]] ([[years]] years, to [[ages_end]]), one calendar day
 at a time. The model is an accounting system with a single random input: the daily returns of the [[tickers]] selected
 tickers. Given one sequence of returns, everything else follows from the plan and the tax rules with no further
 randomness:
@@ -282,7 +401,7 @@ A run repeats this for many return sequences and reports how the results are dis
 | Tax, super and Age Pension rules | [[first_fy]] law, carried forward by fixed rules | See *Tax and super* |
 | Property values, rents and loan rates | Constant growth and rates | See *Property and loans* |
 | Spending needs | Exactly what the strategy says | See *Spending strategies* |
-| Length of life | Not modelled: every path runs to the same end date | To age [[age_end]] |
+| Length of life | Not modelled: [[lives]] | To [[ages_end]] |
 
 The spread of outcomes on every page is therefore **market risk only**, as history sampled it. Inflation surprises,
 changes to the law, wages, health and how long you live are outside the model, so the real spread is wider than the
@@ -455,7 +574,7 @@ $$
 $$
 
 The home is in neither measure. Spending strategies use $S$, because the model never sells the property.
-
+[[couple_ledger]]
 #### One day, in order
 
 | Step | When | What happens |
@@ -507,7 +626,7 @@ and indices. A higher $y_a$ means more tax paid along the way and less deferred.
 
 - **Salary** in financial year $m$ after the start is $\text{salary}_0\,(1+g)^m$, with $g$ = [[wage]], paid in 26
   fortnights until the retirement date. Salary sacrifice grows with it.
-- **The retirement date** is the birthday of the planned retirement age. With a wealth target (Plan, You) it is
+- **The retirement date** is the birthday of the planned retirement age. With a wealth target (Plan, [[first_tab]]) it is
   found on each path: the day after wealth in today's dollars first closes at or above the target. Either that
   birthday is the latest date (*the target or the planned age*, whichever comes first), or it is the earliest and
   a path still short of the target retires on the latest-age birthday (*the target and the planned age*).
@@ -516,7 +635,7 @@ and indices. A higher $y_a$ means more tax paid along the way and less deferred.
   settles the rest (investment income, capital gains, part years) on 31 October, as a payment or a refund.
 - **Super guarantee** is [[sg]] of pay up to the maximum contribution base.
 - **Saving outside super:** each trading day the ledger invests [[saving]], buying a new parcel at the outside-super
-  weights. The cash buffer is [[buffer]]. From the retirement date all cash above the buffer is always reinvested,
+  weights. The cash buffer is [[buffer]]. [[once_retired]] all cash above the buffer is always reinvested,
   including pension payments not yet spent.
 
 #### Paying for something
@@ -567,7 +686,7 @@ E_m = E_0\,(1+g_s)^m
 $$
 
 and each month pays $\phi\,E_m/12$. The factor $\phi$ is 1 until retirement; a strategy changes spending by changing
-$\phi$. (Where a different retirement amount is entered, it replaces $E_0$ from the retirement date.) In this plan retirement spending starts at [[start_rule]], and the strategies run are: [[strategy_names]].
+$\phi$. (Where a different retirement amount is entered, it replaces $E_0$ from the retirement date.) In this plan retirement spending starts at [[start_rule]], and the strategies run are: [[strategy_names]].[[stage_spending]]
 
 **Starting at a percentage.** With a starting rate $\rho_0$, on the first spending date on or after the retirement
 date the ledger sets $\phi = \rho_0 S / E_m$, so yearly spending starts at $\rho_0$ times spendable wealth $S$ at the
@@ -634,7 +753,7 @@ $$
 - **Division 293:** a further 15% on concessional contributions, to the extent that $Y$ plus those contributions
   exceeds [[division_293]].
 - $T_{\min}$ is the minimum tax on capital gains, below.
-
+[[couple_tax]]
 #### Capital gains outside super
 
 Every purchase outside super is its own parcel with a cost base $b$. Selling value $v$ of it realises:
@@ -719,7 +838,7 @@ projected cap can differ from the eventual published one by a step even if the a
 AGE_PENSION = r"""
 #### The payment
 
-From age 67 the single Age Pension is assessed every fortnight on the previous day's closing balances:
+[[pension_who]]
 
 $$
 \begin{aligned}
@@ -731,14 +850,14 @@ $$
 
 | Input, [[first_fy]] | Value |
 | --- | --- |
-| Maximum rate | [[pension_fortnight]] a fortnight ([[pension_year]] a year): basic rate, pension supplement and energy supplement |
+| Maximum rate[[both]] | [[pension_fortnight]] a fortnight ([[pension_year]] a year): basic rate, pension supplement and energy supplement |
 | Assets limit for [[tenure]] | [[limit]] |
 | Assets taper $\tau$ | [[taper_dollars]] a fortnight per \$1,000 over the limit |
 | Deemed income | [[deeming_low]] a year on the first [[deeming_threshold]] of financial assets and [[deeming_high]] on the rest, whatever they earned |
 | Income free area | [[free_area]] a fortnight |
 
-- **Assessed assets** are everything in the ledger (cash, outside investments and all super, which counts from Age
-  Pension age), plus the other assets entered in the plan ([[other_assets]], held constant), plus equity in an
+- **Assessed assets** are everything in the ledger ([[assessed_super]]),
+  plus the other assets entered in the plan ([[other_assets]], held constant), plus equity in an
   investment property. The home is exempt and a home loan is not deducted.
 - **Financial assets** for deeming are the ledger's accounts.
 - **Tax.** [[taxable_share]] of each payment is assessable income (the basic rate and the taxable part of the
@@ -760,8 +879,7 @@ $$
 $$
 
 with $m$ = [[sapto]] and $s$ = [[sapto_from]]; it is nil from [[sapto_out]]. It is not refundable, and a person entitled
-to any of it uses higher Medicare low-income thresholds. These are the latest published amounts (2025-26), held
-unchanged.
+to any of it uses higher Medicare low-income thresholds. [[sapto_basis]]
 
 #### Later years
 
@@ -772,14 +890,14 @@ therefore matters more late in a long run than a constant-dollar reading would s
 
 #### Simplifications
 
-- **One single person** at normal rates. No couple rates, Rent Assistance, concession cards or gifting rules.
+- [[pension_kind]]
 - **Daily revaluation.** Assets are assessed at the previous close every fortnight. Centrelink revalues investments
   periodically, so real payments respond to markets with a lag.
 - **One rate per financial year.** The law indexes rates on 20 March and 20 September; the model applies the
   September 2026 values from 1 July.
 - **Claimed on time**, with the residence rules met.
 - **Outcome tiers** (Outcomes page). A path that never ran out is on the *full Age Pension* if any financial year paid
-  at least 95% of 26 maximum fortnights, on a *part Age Pension* if it was paid less, and *self-funded* if it was
+  at least 95% of 26 maximum fortnights[[full_year]], on a *part Age Pension* if it was paid less, and *self-funded* if it was
   paid none. The 95% allows for the first fortnights after a threshold moves.
 """
 
@@ -928,12 +1046,89 @@ look better than a fuller model would give; "cautious" the reverse. The directio
 
 | Assumption | In this plan | Effect on results |
 | --- | --- | --- |
-| One person, taxed and means-tested as single | | A couple's tax, super caps and Age Pension differ materially |
+[[household_row]]
 | Work stops for good at the retirement age, or when a wealth target is reached | | No part-time income, redundancy or early forced retirement; no return to work if wealth later falls below the target |
 | Spending follows the strategy exactly | [[strategy_names]] | No health or aged-care shocks, and no cutting back in a crisis under fixed spending |
-| Every path runs to one end date | Age [[age_end]] | "Ran out" covers only the years simulated; no weighting by survival |
+| Every path runs to one end date | To [[ages_end]] | "Ran out" covers only the years simulated; no weighting by survival |
 | The Age Pension is claimed on time and reassessed every fortnight on market values | | Real payments lag markets |
 | Property values grow at a fixed rate and property is never sold | [[property_growth]] a year | Understates the spread of total wealth; a path short of money cannot use the equity |
+"""
+
+
+COUPLE = r"""
+#### What is shared and what is each person's own
+
+| Item | Whose |
+| --- | --- |
+| Cash and its buffer, spending, your home and its loan | The household's. Interest on cash is taxed half to each of you |
+| Pay, salary sacrifice, super, pension, tax return, Age Pension | Each person's own. Super's caps and balances are never pooled: each of you has a [[concessional]] concessional cap |
+| Outside investments | A portfolio in each name, and a joint one whose income and gains are taxed half to each of you. [[joint]] |
+| Investment property | Owned in shares ([[owned]]): rent, interest, costs and losses follow them; the cash is the household's |
+| Spending strategy, starting rate and wealth targets | The household's wealth, everything the two of you hold |
+
+#### Who saves
+
+Spare cash is whatever stands above the buffer. It is invested on a trading day once there is [[minimum_buy]] of it, so
+that a few cents of interest do not buy a new parcel each day. It goes to the portfolios in proportion to the cash each
+brought in since the last purchase: $q_1$ and $q_2$ from the two of you (pay, pension payments, Age Pension, tax refunds and
+income from your own portfolio) and $q_J$ from the joint portfolio's income. With $j$ the share of your savings you send to the
+joint portfolio and $X$ the spare cash,
+
+$$
+\text{to person } i = \frac{(1-j)\,q_i}{q_1+q_2+q_J}\,X, \qquad
+\text{to the joint portfolio} = \frac{q_J + j\,(q_1+q_2)}{q_1+q_2+q_J}\,X.
+$$
+
+With fixed amounts instead, each person's amount is invested on their own paydays while they work, and the joint amount while
+either of you does.
+
+#### Who pays
+
+A payment that cash cannot cover is met in the order on the *Daily ledger* tab. Within each source everyone takes part in
+proportion to what they hold: all outside portfolios first, then the super accounts of whoever can reach theirs, then the
+pensions. A partner who has not reached preservation age keeps their super untouched, so a household can run short while
+one of you still holds super.
+
+Selling in proportion is a rule, not advice. Selling first from the person with the lower tax rate would often cost less
+tax; the model does not look for that.
+
+#### Three stages of spending
+
+Spending is [[spending_now]] a year now. From the first retirement until the second it is: [[between]]. Once you have both
+retired the chosen strategy starts, on the wealth of the day the second of you retires. Someone without a salary does not
+hold the household back from retiring.
+
+**Two wealth targets.** Each person's target is compared with the household's wealth at every close. The run stops on the
+day the first target is met, retires that person the next day, and carries on from there until the other target is met
+or the other person reaches their latest age. With the same target for both, you stop on the same day.
+
+#### Tax that looks at both of you
+
+Each of you is assessed on your own income. Four things depend on the other person:
+
+| Rule | How it works for a couple |
+| --- | --- |
+| Medicare levy | No levy while your combined taxable income is up to [[family_lower]] ([[family_seniors]] with the seniors offset). Above it the levy is reduced by 2% of that amount less 8% of the excess, shared by taxable income |
+| Medicare levy surcharge | The tier is set by your combined income, from [[family_surcharge]]. Hospital cover is [[cover]] for both of you in this plan. A person with a very low income pays none |
+| Seniors and pensioners offset | Entitlement is tested on half of your combined income, up to [[half_cut_out]]; each offset then falls with that person's own income |
+| Unused seniors offset | What one of you cannot use, because their tax is too small, raises the other's offset. The transferable part falls by 15 cents for each dollar of income over \$6,000 |
+
+Capital gains, the minimum tax on them, Division 293 and Division 296 look at one person at a time.
+
+#### The Age Pension with one of you under 67
+
+The one who has turned 67 is paid the partnered rate, at most [[pension_each]] a fortnight (a single person's most is
+[[pension_single]]). The test counts everything the two of you hold and earn, with one exception: super that the younger one has
+not started drawing as a pension. When they turn 67 their super counts too, and they are paid from the first payday
+after the birthday, for the days since it.
+
+#### What is left out
+
+- **A death.** Both of you live to the end of every path: [[you_are]] and [[partner_is]] at the end. The survivor's
+  spending, single-rate pension and inherited super are not modelled.
+- **Separation**, new relationships and children, including the family tax rules that count children.
+- **Splitting super contributions**, spouse contributions and their tax offset.
+- **Couples separated by illness or living in aged care**, who are paid the single rate.
 """
 
 
@@ -947,17 +1142,18 @@ def page(run):
     plan = run.plan
     strategies = run.strategies or {run.rule: run}
     values = facts(run)
-    tabs = st.tabs(["Overview", "Markets", "Daily ledger", "Spending strategies", "Tax and super", "Age Pension",
-                    "Property and loans", "Reading results", "Assumptions"])
+    couple = is_couple(plan)
+    tabs = st.tabs(["Overview", "Markets", "Daily ledger", *(["The two of you"] if couple else []), "Spending strategies",
+                    "Tax and super", "Age Pension", "Property and loans", "Reading results", "Assumptions"])
     with tabs[0]:
         left, right = st.columns([1.25, 1], gap="medium")
         with left, card("overview"):
             _markdown(OVERVIEW, values)
         with right, card("dollars"):
             _markdown(DOLLARS, values)
-    for tab, name, text in zip(tabs[1:], ("markets", "ledger", "spending", "tax", "agepension", "property", "results",
-                                          "assumptions"),
-                               (MARKETS, LEDGER, SPENDING, TAX, AGE_PENSION, PROPERTY, RESULTS, ASSUMPTIONS)):
+    texts = {"markets": MARKETS, "ledger": LEDGER, **({"couple": COUPLE} if couple else {}), "spending": SPENDING, "tax": TAX,
+             "agepension": AGE_PENSION, "property": PROPERTY, "results": RESULTS, "assumptions": ASSUMPTIONS}
+    for tab, (name, text) in zip(tabs[1:], texts.items()):
         with tab, card(name):
             _markdown(text, values)
             if name == "tax":
@@ -989,8 +1185,8 @@ def page(run):
                 for rule in strategies:
                     own = run.folder / "strategies" / rule if nested else run.folder
                     files += [(own / name, f"{STRATEGY_NAMES[rule]}: " if nested else "")
-                              for name in ("retirement_outcomes.png", "retirement_range.png", "retirement_markets.png",
-                                           "retirement_flows.png", "ledger.png")]
+                              for name in ("retirement_stages.png", "retirement_outcomes.png", "retirement_range.png",
+                                           "retirement_markets.png", "retirement_flows.png", "ledger.png")]
                 for file, prefix in files:
                     if file.exists():
                         st.image(str(file), caption=prefix + file.name.replace("_", " ").replace(".png", ""))

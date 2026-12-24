@@ -1,4 +1,9 @@
-"""The Plan page: every input, in four tabs. Each widget writes straight into the plan dictionary in session state."""
+"""The Plan page: every input, in tabs. Each widget writes straight into the plan dictionary in session state.
+
+A plan is for one person or a couple (ADR 0070). Fields about one person are drawn by functions that take the *holder* of
+that person's sections (``plan.holders``) and a key prefix, so both people use the same code: the prefix is empty for the
+first person, whose widget keys are those of a single plan, and ``p_`` for the partner.
+"""
 
 import calendar
 from datetime import date
@@ -8,12 +13,15 @@ import streamlit as st
 
 from financial_simulations.data.plan_markets import CUSTOM_TICKERS, FUND_TICKERS, TICKERS, describe, native_currency
 from financial_simulations.data.ticker_store import download, market, stored_symbols
-from financial_simulations.retirement.paths import CPU_HEADROOM, automatic_workers
+from financial_simulations.retirement.paths import most_workers
 from financial_simulations.retirement.ledger import Mortgage
-from financial_simulations.retirement.plan import (MAX_PORTFOLIOS, PORTFOLIO_NAME, PORTFOLIO_NAME_LENGTH, RENT_KEPT,
-                                                   sacrifice_per_year)
+from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, MAX_PORTFOLIOS, PERSON_NAME_LENGTH,
+                                                   PORTFOLIO_NAME, PORTFOLIO_NAME_LENGTH, RENT_KEPT, called, called_whose,
+                                                   holders, is_couple,
+                                                   people_names, sacrifice_per_year, whose, with_partner)
 from financial_simulations.rules.au.parameters import load_ruleset
-from financial_simulations.rules.au.tax import IncomeYear, assess
+from financial_simulations.rules.au.tax import IncomeYear, assess, assess_couple
+from financial_simulations.ui import people
 from financial_simulations.ui.state import cached_market, calculation_cores, key
 from financial_simulations.ui.theme import card, explain, notice
 
@@ -68,87 +76,137 @@ def rebalance_choice(current, name, help):
                     format_func=REBALANCE_LABELS.get, key=key(name), help=help)
 
 
+PREFIXES = ("", "p_")  # widget-key prefixes for the first person and the partner
+HOUSEHOLDS = ("One person", "A couple")
+
+
+def household_choice(plan):
+    """One person or a couple. The partner's details are kept when a plan goes back to one person."""
+    with card("household"):
+        left, right = st.columns([1.15, 1], gap="medium", vertical_alignment="center")
+        with left:
+            chosen = st.segmented_control("This plan is for", HOUSEHOLDS, default=HOUSEHOLDS[is_couple(plan)], required=True,
+                                          key=key("household"),
+                                          help="A couple shares one cash account and one spending plan. Each person has their "
+                                               "own pay, super, investments, tax return and retirement rule.")
+        if (chosen == HOUSEHOLDS[1]) != is_couple(plan):
+            if chosen == HOUSEHOLDS[1]:
+                with_partner(plan)
+            else:
+                plan["partner"]["included"] = False
+            st.rerun()  # the tabs differ, so draw the page again from the top
+        if is_couple(plan):
+            with right:
+                plan["person"]["private_hospital_cover"] = st.checkbox(
+                    "Private hospital cover for both of you", plan["person"]["private_hospital_cover"], key=key("cover"),
+                    help="Cover avoids the Medicare levy surcharge. A couple is tested on their combined income, and both need "
+                         "cover for either to be free of it.")
+
+
+def birth_and_retirement(plan, holder, pre):
+    """One person's birth date, planned retirement age and wealth target (ADRs 0063, 0066 and 0070)."""
+    person, couple = holder["person"], is_couple(plan)
+    # The salary box is drawn below, so its new value is read here before the plan has it.
+    working = not couple or st.session_state.get(key(f"{pre}salary"), holder["employment"]["annual_salary"]) > 0
+    person["date_of_birth"] = date_fields("Date of birth", date.fromisoformat(person["date_of_birth"]), f"{pre}born", 1930, 2010)
+    a, b = st.columns(2)
+    person["retirement_age"] = int(a.number_input(
+        "Planned retirement age", 18, 80, int(person["retirement_age"]), 1, key=key(f"{pre}retire"),
+        help=("Salary stops on this birthday. With a wealth target below, this is the latest age you retire, "
+              "or the earliest if you retire only once you reach both the target and this age.")
+        + (" Someone without a salary: this only decides when their super can be reached (from 60 if they have stopped work "
+           "by then, otherwise 65)." if couple else "")))
+    if not couple:
+        with b:
+            st.markdown("&nbsp;")
+            person["private_hospital_cover"] = st.checkbox(
+                "Private hospital cover", person["private_hospital_cover"], key=key("cover"),
+                help="Cover avoids the Medicare levy surcharge.")
+    # Retire once wealth reaches a target (ADR 0063): each market path then has its own retirement date.
+    wealth = "the household's wealth" if couple else "your wealth"
+    a, b = st.columns([1.3, 1])
+    target = float(a.number_input(
+        "Retire once wealth reaches ($, 0 = off)", 0.0, 1e10, float(person.get("retire_at_wealth", 0.0)), 50000.0,
+        key=key(f"{pre}retire_at_wealth"), disabled=not working,
+        help=f"In today's dollars. {'This person retires' if couple else 'You retire'} the day after {wealth} first closes "
+             "at or above this amount, on each market path separately; the choice below says how it combines with the "
+             "planned retirement age. 0 retires at the planned age on every path."
+             + (" Each of you can have a target; the same target for both means you stop on the same day." if couple else "")))
+    # Without a salary there is no target; the greyed-out box keeps what was typed, for when the salary comes back.
+    person["retire_at_wealth"] = target if working else 0.0
+    off = not person["retire_at_wealth"]
+    measures = {"total": "Total wealth", "spendable": "Spendable wealth"}
+    person["retire_at_wealth_measure"] = b.selectbox(
+        "Measured on", list(measures), index=list(measures).index(person.get("retire_at_wealth_measure", "total")),
+        format_func=measures.get, key=key(f"{pre}retire_at_wealth_measure"), disabled=off,
+        help="Total wealth is everything less loans, including an investment property's equity. Spendable "
+             "wealth leaves the property and its loan out.")
+    # Whichever comes first, or only once both are reached (ADR 0066). The age box beside it keeps its place
+    # and size: the earliest age for the first rule, the latest for the second.
+    a, b = st.columns([1.3, 1])
+    rules = {"either": "The target or the planned age", "both": "The target and the planned age"}
+    person["retire_at_wealth_rule"] = a.selectbox(
+        "Retire when you reach", list(rules), index=list(rules).index(person.get("retire_at_wealth_rule", "either")),
+        format_func=rules.get, key=key(f"{pre}retire_at_wealth_rule"), disabled=off,
+        help="**Or:** whichever comes first. The planned retirement age is the latest age, and *Not before age* "
+             "stops the target retiring you too early. **And:** only once you have reached both. The planned "
+             "retirement age is the earliest age, so no path retires before it, and a path still short of the "
+             "target retires at the *Latest age*.")
+    if person["retire_at_wealth_rule"] == "both":
+        person["latest_retirement_age"] = int(b.number_input(
+            "Latest age", 18, 80, int(person.get("latest_retirement_age", 70)), 1,
+            key=key(f"{pre}latest_retirement_age"), disabled=off,
+            help="A path whose wealth has not reached the target by this birthday retires on it. It cannot be "
+                 "before the planned retirement age."))
+    else:
+        person["earliest_retirement_age"] = int(b.number_input(
+            "Not before age (0 = any)", 0, 80, int(person.get("earliest_retirement_age", 0)), 1,
+            key=key(f"{pre}earliest_retirement_age"), disabled=off,
+            help="The target cannot retire you before this birthday."))
+    both = person["retire_at_wealth_rule"] == "both"
+    notice(None if off else
+           "The latest age cannot be before the planned retirement age."
+           if both and person["latest_retirement_age"] < person["retirement_age"] else
+           "*Not before age* cannot be after the planned retirement age, which is the latest age."
+           if not both and person["earliest_retirement_age"] > person["retirement_age"] else None)
+
+
+def pay_inputs(plan, holder, pre):
+    """One person's salary and salary sacrifice."""
+    employment, couple = holder["employment"], is_couple(plan)
+    employment["annual_salary"] = money("Gross annual salary (AUD, excluding super)", employment["annual_salary"], f"{pre}salary",
+                                        help="Paid fortnightly until retirement. This is this year's salary."
+                                             + (" 0 for someone who does not work for pay: the household then retires when the "
+                                                "other person does." if couple else ""))
+    employment["salary_indexed"] = st.checkbox(
+        f"Salary rises each year with wage growth ({plan['assumptions']['wage_growth_annual']:.1%})",
+        employment.get("salary_indexed", True), key=key(f"{pre}salary_indexed"),
+        help="Each 1 July salary and salary sacrifice rise by the wage-growth assumption (Assumptions tab). "
+             "Untick to keep salary the same dollar amount every year, which means a real pay cut each year.")
+    mode = st.radio("Salary sacrifice to super, on top of the 12% super guarantee", ["% of salary", "Dollars per year"],
+                    index=0 if employment["salary_sacrifice_per_year"] == 0 else 1, horizontal=True,
+                    key=key(f"{pre}sacrifice_mode"))
+    if mode == "% of salary":
+        employment["salary_sacrifice_percent"] = percent("Salary sacrifice % of salary",
+                                                         employment["salary_sacrifice_percent"], f"{pre}sacrifice_pct",
+                                                         low=0, high=100, step=0.5)
+        employment["salary_sacrifice_per_year"] = 0.0
+    else:
+        employment["salary_sacrifice_per_year"] = money("Salary sacrifice per year",
+                                                        employment["salary_sacrifice_per_year"], f"{pre}sacrifice")
+        employment["salary_sacrifice_percent"] = 0.0
+
+
 def inputs_you(plan):
-    person, employment = plan["person"], plan["employment"]
+    household_choice(plan)
     left, right = st.columns([1.15, 1], gap="medium")
     with left:
         with card("you"):
             st.subheader("About you")
-            person["date_of_birth"] = date_fields("Date of birth", date.fromisoformat(person["date_of_birth"]), "born", 1930, 2010)
-            a, b = st.columns(2)
-            person["retirement_age"] = int(a.number_input(
-                "Planned retirement age", 18, 80, int(person["retirement_age"]), 1, key=key("retire"),
-                help="Salary stops on this birthday. With a wealth target below, this is the latest age you retire, "
-                     "or the earliest if you retire only once you reach both the target and this age."))
-            with b:
-                st.markdown("&nbsp;")
-                person["private_hospital_cover"] = st.checkbox(
-                    "Private hospital cover", person["private_hospital_cover"], key=key("cover"),
-                    help="Cover avoids the Medicare levy surcharge.")
-            # Retire once wealth reaches a target (ADR 0063): each market path then has its own retirement date.
-            a, b = st.columns([1.3, 1])
-            person["retire_at_wealth"] = float(a.number_input(
-                "Retire once wealth reaches ($, 0 = off)", 0.0, 1e10, float(person.get("retire_at_wealth", 0.0)), 50000.0,
-                key=key("retire_at_wealth"),
-                help="In today's dollars. You retire the day after your wealth first closes at or above this amount, on "
-                     "each market path separately; the choice below says how it combines with the planned retirement "
-                     "age. 0 retires at the planned age on every path."))
-            off = not person["retire_at_wealth"]
-            measures = {"total": "Total wealth", "spendable": "Spendable wealth"}
-            person["retire_at_wealth_measure"] = b.selectbox(
-                "Measured on", list(measures), index=list(measures).index(person.get("retire_at_wealth_measure", "total")),
-                format_func=measures.get, key=key("retire_at_wealth_measure"), disabled=off,
-                help="Total wealth is everything less loans, including an investment property's equity. Spendable "
-                     "wealth leaves the property and its loan out.")
-            # Whichever comes first, or only once both are reached (ADR 0066). The age box beside it keeps its place
-            # and size: the earliest age for the first rule, the latest for the second.
-            a, b = st.columns([1.3, 1])
-            rules = {"either": "The target or the planned age", "both": "The target and the planned age"}
-            person["retire_at_wealth_rule"] = a.selectbox(
-                "Retire when you reach", list(rules), index=list(rules).index(person.get("retire_at_wealth_rule", "either")),
-                format_func=rules.get, key=key("retire_at_wealth_rule"), disabled=off,
-                help="**Or:** whichever comes first. The planned retirement age is the latest age, and *Not before age* "
-                     "stops the target retiring you too early. **And:** only once you have reached both. The planned "
-                     "retirement age is the earliest age, so no path retires before it, and a path still short of the "
-                     "target retires at the *Latest age*.")
-            if person["retire_at_wealth_rule"] == "both":
-                person["latest_retirement_age"] = int(b.number_input(
-                    "Latest age", 18, 80, int(person.get("latest_retirement_age", 70)), 1,
-                    key=key("latest_retirement_age"), disabled=off,
-                    help="A path whose wealth has not reached the target by this birthday retires on it. It cannot be "
-                         "before the planned retirement age."))
-            else:
-                person["earliest_retirement_age"] = int(b.number_input(
-                    "Not before age (0 = any)", 0, 80, int(person.get("earliest_retirement_age", 0)), 1,
-                    key=key("earliest_retirement_age"), disabled=off,
-                    help="The target cannot retire you before this birthday."))
-            both = person["retire_at_wealth_rule"] == "both"
-            notice(None if off else
-                   "The latest age cannot be before the planned retirement age."
-                   if both and person["latest_retirement_age"] < person["retirement_age"] else
-                   "*Not before age* cannot be after the planned retirement age, which is the latest age."
-                   if not both and person["earliest_retirement_age"] > person["retirement_age"] else None)
+            birth_and_retirement(plan, plan, "")
         with card("work"):
             st.subheader("Work")
-            employment["annual_salary"] = money("Gross annual salary (AUD, excluding super)", employment["annual_salary"], "salary",
-                                                help="Paid fortnightly until retirement. This is this year's salary.")
-            employment["salary_indexed"] = st.checkbox(
-                f"Salary rises each year with wage growth ({plan['assumptions']['wage_growth_annual']:.1%})",
-                employment.get("salary_indexed", True), key=key("salary_indexed"),
-                help="Each 1 July salary and salary sacrifice rise by the wage-growth assumption (Assumptions tab). "
-                     "Untick to keep salary the same dollar amount every year, which means a real pay cut each year.")
-            mode = st.radio("Salary sacrifice to super, on top of the 12% super guarantee", ["% of salary", "Dollars per year"],
-                            index=0 if employment["salary_sacrifice_per_year"] == 0 else 1, horizontal=True,
-                            key=key("sacrifice_mode"))
-            if mode == "% of salary":
-                employment["salary_sacrifice_percent"] = percent("Salary sacrifice % of salary",
-                                                                 employment["salary_sacrifice_percent"], "sacrifice_pct",
-                                                                 low=0, high=100, step=0.5)
-                employment["salary_sacrifice_per_year"] = 0.0
-            else:
-                employment["salary_sacrifice_per_year"] = money("Salary sacrifice per year",
-                                                                employment["salary_sacrifice_per_year"], "sacrifice")
-                employment["salary_sacrifice_percent"] = 0.0
+            pay_inputs(plan, plan, "")
     with right:
         with card("pay"):
             work_summary(plan)
@@ -158,16 +216,46 @@ def inputs_you(plan):
             property_inputs(plan)
 
 
+def inputs_both(plan):
+    """A couple's first tab: the two people side by side, what that means over time, and where their pay goes."""
+    household_choice(plan)
+    for column, holder, pre, fallback in zip(st.columns(2, gap="medium"), holders(plan), PREFIXES, ("You", "Partner")):
+        with column, card(f"{pre}you"):
+            person = holder["person"]
+            name = st.text_input("Name", person["name"], key=key(f"{pre}person_name"), max_chars=PERSON_NAME_LENGTH,
+                                 help="Used in the charts and tables.")
+            person["name"] = name.strip() or fallback
+            birth_and_retirement(plan, holder, pre)
+            st.markdown("**Work**")
+            pay_inputs(plan, holder, pre)
+    names = people_names(plan)
+    notice("Give the two of you different names: they label the charts." if names[0].casefold() == names[1].casefold() else None)
+    with card("timeline"):
+        people.plan_timeline(plan)
+    with card("pay"):
+        couple_pay_summary(plan)
+
+
+def inputs_home(plan):
+    """A couple's home and any investment property, which one person has on the You tab."""
+    left, right = st.columns(2, gap="medium")
+    with left, card("mortgage"):
+        home_inputs(plan)
+    with right, card("investment_property"):
+        property_inputs(plan)
+
+
 def home_inputs(plan):
     """The home you live in: whether you own it, its value and running costs (ADR 0055) and its loan (ADR 0052), or
     the rent you pay."""
     st.subheader("Your home")
-    person, house = plan["person"], plan["home"]
+    person, house, couple = plan["person"], plan["home"], is_couple(plan)
     person["homeowner"] = st.checkbox(
-        "I own the home I live in", person["homeowner"], key=key("homeowner"),
+        "We own the home we live in" if couple else "I own the home I live in", person["homeowner"], key=key("homeowner"),
         help="Only the home you live in, not a property you rent out (that goes in the Investment property card). Your "
-             "home is exempt from the Age Pension assets test, and homeowners have a lower assets limit ($333,000 "
-             "instead of $600,000 for a full pension).")
+             "home is exempt from the Age Pension assets test, and homeowners have a lower assets limit "
+             + ("($499,000 for a couple instead of $766,000 for a full pension)." if couple else
+                "($333,000 instead of $600,000 for a full pension)."))
     if not person["homeowner"]:
         person["weekly_rent"] = float(st.number_input(
             "Rent you pay where you live, weekly (0 = none)", 0.0, 1e5, float(person["weekly_rent"]), 10.0,
@@ -295,8 +383,15 @@ def property_inputs(plan):
                 help="Only for a property you held before 7.30 pm AEST on 12 May 2026, or a new build. Otherwise, from "
                      "1 July 2027 a rental loss cannot reduce tax on other income: it is carried forward against later "
                      "rent. Unticked, the planner carries losses forward in every year.")
+    if is_couple(plan):
+        you, partner = people_names(plan)
+        estate["owned_share"] = st.slider(
+            f"Share {called(you)} own{'' if you == 'You' else 's'}, %", 0, 100,
+            int(round(estate["owned_share"] * 100)), 5, key=key("property_owned"),
+            help=f"The rest is {called_whose(partner)}. It decides whose tax return the rent, interest, costs and any losses go on; the "
+                 "cash is the household's.") / 100
     if not plan["person"]["homeowner"]:
-        moving = st.checkbox("I'll move into it", estate["move_in_date"] is not None, key=key("property_move"),
+        moving = st.checkbox("We'll move into it" if is_couple(plan) else "I'll move into it", estate["move_in_date"] is not None, key=key("property_move"),
                              help="From that day it is your home: the rent from tenants and any rent you pay stop, its "
                                   "loan becomes a home loan (no tax deduction), its running costs become the home "
                                   "rate, and the Age Pension treats it as your exempt home. It then leaves total wealth, "
@@ -332,6 +427,95 @@ def property_inputs(plan):
             "income.", "How the investment property is modelled")
 
 
+def yearly_repayments(plan):
+    """The home loan's required repayments in a year."""
+    loan = plan["mortgage"]
+    if loan["balance"] <= 0:
+        return 0.0
+    rate, n = loan["interest_rate"] / 26, max(1, round(loan["years"] * 26))
+    return 26 * (loan["balance"] / n if rate == 0 else loan["balance"] * rate / (1 - (1 + rate) ** -n))
+
+
+def pay_split(plan, holder, rules):
+    """One person's first-year pay before tax: salary, sacrifice, super guarantee and the year for the tax estimate."""
+    salary = holder["employment"]["annual_salary"]
+    sacrifice = min(sacrifice_per_year(holder), salary)
+    guarantee = rules["super_guarantee_rate"] * min(salary, rules["maximum_contribution_base"])
+    year = IncomeYear(labour_income=salary - sacrifice, reportable_employer_super=sacrifice,
+                      low_tax_contributions=guarantee + sacrifice,
+                      private_hospital_cover=plan["person"]["private_hospital_cover"])
+    return {"salary": salary, "sacrifice": sacrifice, "guarantee": guarantee, "year": year}
+
+
+def couple_pay_summary(plan):
+    """First-year estimate of where a couple's pay goes, person by person and then together (2026-27 rules)."""
+    st.subheader("Where your pay goes")
+    names, rules = people_names(plan), load_ruleset("2026-27")
+    split = [pay_split(plan, holder, rules) for holder in holders(plan)]
+    if not any(each["salary"] for each in split):
+        st.caption("No salaries: spending is paid from cash, outside investments and, once accessible, super.")
+        return
+    st.caption("First-year estimate under the 2026-27 rules, before investment income.")
+    taxes = [part.net_tax + part.division_293_tax for part in assess_couple([each["year"] for each in split], rules)]
+    home = [each["salary"] - each["sacrifice"] - tax for each, tax in zip(split, taxes)]
+    into_super = [each["guarantee"] + each["sacrifice"] for each in split]
+    rows = (("Salary", [each["salary"] for each in split]), ("Into super", into_super), ("Income tax", taxes),
+            ("**Take-home pay**", home))
+    cell = lambda value: dollars(value, escape=True)
+    left, right = st.columns([1.2, 1], gap="large")
+    with left:
+        st.markdown(f"| A year | {names[0]} | {names[1]} | Together |\n| --- | ---: | ---: | ---: |\n" + "\n".join(
+            f"| {label} | {cell(values[0])} | {cell(values[1])} | {cell(sum(values))} |" for label, values in rows))
+        st.caption(f"Into super is the 12% guarantee plus salary sacrifice, before 15% contributions tax. The cap on it is "
+                   f"{cell(rules['concessional_cap'])} each.")
+    estate = plan["investment_property"]
+    rented = property_first_year(estate)["net"] if estate["value"] > 0 else 0.0
+    housing = plan["person"]["weekly_rent"] * 52 + plan["home"]["running_costs"] * plan["home"]["value"]
+    repayments = yearly_repayments(plan)
+    out = [("Take-home pay", sum(home)), ("Spending", -plan["spending"]["annual"]), ("Home loan repayments", -repayments),
+           ("Rent" if plan["person"]["weekly_rent"] else "Running costs of your home", -housing),
+           ("Investment property, after costs and repayments", rented)]
+    surplus = sum(value for _, value in out)
+    fixed = plan["outside"]["saving"] == "fixed"
+    wanted = [plan["outside"]["contribution_per_year"], plan["partner"]["outside"]["contribution_per_year"],
+              plan["joint"]["contribution_per_year"]]
+    if fixed:
+        invested = min(sum(wanted), max(surplus, 0.0))
+        parts = [invested * each / sum(wanted) if sum(wanted) else 0.0 for each in wanted]
+    else:
+        invested, joint = max(surplus, 0.0), plan["joint"]["saving_share"]
+        parts = [invested * pay / sum(home) * (1 - joint) if sum(home) else 0.0 for pay in home] + [invested * joint]
+    extra = invested * plan["mortgage"]["extra_share"] if repayments else 0.0
+    keep = 1 - extra / invested if invested else 1.0
+    with right:
+        st.markdown("| Together, a year | |\n| --- | ---: |\n" + "\n".join(
+            f"| {label} | {cell(value)} |" for label, value in out if value or label == "Take-home pay")
+            + f"\n| **Left over** | **{cell(surplus)}** |")
+        goes = [f"{called_whose(name)} portfolio {cell(part * keep)}" for name, part in zip(names, parts) if part * keep > 0.5]
+        goes += [f"the joint portfolio {cell(parts[2] * keep)}"] if parts[2] * keep > 0.5 else []
+        goes += [f"the home loan {cell(extra)}"] if extra > 0.5 else []
+        st.caption(("Of it, invested in the first year: " + "; ".join(goes) + "." if goes else
+                    "Nothing is left to invest: the gap is paid from cash and then by selling investments.")
+                   + (f" The other {cell(surplus - invested)} stays in cash." if fixed and surplus > invested + 1 else ""))
+    for name, amount in zip(names, into_super):
+        notice(f"{whose(name)} super guarantee plus salary sacrifice (${amount:,.0f}) is above the "
+               f"${rules['concessional_cap']:,.0f} concessional cap. Unless there is carried-forward unused cap, the run will "
+               "stop with an excess-contributions message." if amount > rules["concessional_cap"] else None)
+    explain(f"""
+Both salaries go into one household cash account after tax is withheld. Spending (monthly), loan repayments (fortnightly)
+and tax (each 31 October) are paid from it.
+
+**What is left over** is invested once there is {cell(COUPLE_MINIMUM_INVESTMENT)} of it above the cash buffer, and goes to
+the portfolio of whoever it came from: if one of you brings home two thirds of the pay, two thirds of the savings go to
+that person's portfolio. After one of you retires the other's pay goes to the other's portfolio, and pension payments you
+do not spend go to the portfolio of the person they were paid to. On the Investments tab you can send a share of all
+savings to a joint portfolio, or invest fixed amounts instead.
+
+**When cash runs short** the money comes from extra home loan repayments you can redraw, then from selling every
+investment portfolio in proportion to its size, then from the super of whoever can reach theirs.
+""", "How a couple's money is shared")
+
+
 def work_summary(plan):
     """First-year estimate of where pay goes, using the 2026-27 rules."""
     st.subheader("Where your pay goes")
@@ -348,10 +532,7 @@ def work_summary(plan):
                             low_tax_contributions=concessional,
                             private_hospital_cover=plan["person"]["private_hospital_cover"]), rules)
     loan = plan["mortgage"]
-    repayments = 0.0
-    if loan["balance"] > 0:
-        rate, n = loan["interest_rate"] / 26, max(1, round(loan["years"] * 26))
-        repayments = 26 * (loan["balance"] / n if rate == 0 else loan["balance"] * rate / (1 - (1 + rate) ** -n))
+    repayments = yearly_repayments(plan)
     estate = plan["investment_property"]
     property_net = property_first_year(estate)["net"] if estate["value"] > 0 else 0.0
     housing = plan["person"]["weekly_rent"] * 52 + plan["home"]["running_costs"] * plan["home"]["value"]
@@ -479,7 +660,7 @@ def inputs_investments(plan):
         chosen, measured = st.columns([3, 1], gap="medium")
         with chosen:
             plan["assets"] = st.multiselect(
-                "Tickers available to both portfolios", options, default=plan["assets"], key=key("tickers"),
+                "Tickers available to every portfolio" if is_couple(plan) else "Tickers available to both portfolios", options, default=plan["assets"], key=key("tickers"),
                 format_func=lambda ticker: f"{ticker} · {ticker_kind(ticker)}",
                 help="Long-history datasets extend back to 1970; fund and downloaded tickers begin at their first "
                      "recorded day.")
@@ -540,6 +721,97 @@ def inputs_investments(plan):
         notice(message, "success" if level == "success" else "error")
         explain(ticker_guide([t for t in options if t not in TICKERS and t in downloaded]),
                 "What these tickers are, and adding others")
+    (couple_accounts if is_couple(plan) else single_accounts)(plan, names)
+    compared_portfolios(plan, names)
+
+
+CASH_HELP = "Assumed nominal rate on all outside cash, credited daily and taxed as income."
+SAVING_LABELS = {"surplus": "Everything left after tax and spending", "fixed": "A fixed amount"}
+
+
+def cash_amount(plan):
+    plan["outside"]["cash"] = money("Cash today", plan["outside"]["cash"], "cash")
+
+
+def cash_buffer(plan):
+    plan["outside"]["cash_buffer"] = money("Cash buffer kept uninvested", plan["outside"]["cash_buffer"], "buffer")
+
+
+def cash_interest(plan, help=CASH_HELP):
+    plan["outside"]["cash_interest"] = percent("Interest on cash %/yr", plan["outside"]["cash_interest"], "cash_interest",
+                                               low=-5, high=20, step=0.25, help=help)
+
+
+def saving_mode(plan):
+    couple = is_couple(plan)
+    plan["outside"]["saving"] = st.radio(
+        "Yearly additions from your pay until retirement", list(SAVING_LABELS),
+        index=list(SAVING_LABELS).index(plan["outside"]["saving"]), horizontal=True, key=key("saving"),
+        format_func={**SAVING_LABELS, **({"fixed": "Fixed amounts"} if couple else {})}.get,
+        help=("Contributions come out of your pay each fortnight and stop at each person's retirement date. Once you have both "
+              "retired all cash above the buffer is reinvested, such as pension payments, distributions and interest you do "
+              "not spend." if couple else
+              "Contributions come out of your pay each fortnight and stop at your retirement date. "
+              "After retirement all cash above the buffer is reinvested in this portfolio, such as "
+              "pension payments, distributions and interest you do not spend."))
+    return plan["outside"]["saving"] == "fixed"
+
+
+def contribution(table, name, help="Invested in equal amounts each fortnightly payday. Leftover pay stays in cash."):
+    table["contribution_per_year"] = money("Yearly addition to outside investments", table["contribution_per_year"], name,
+                                           help=help)
+
+
+def contribution_indexed(plan):
+    plan["outside"]["contribution_indexed"] = st.checkbox(
+        f"Increase it with inflation each 1 July ({plan['assumptions']['cpi_annual']:.1%} CPI)",
+        plan["outside"]["contribution_indexed"], key=key("contribution_indexed"))
+
+
+def opening_tax_position(plan, table, pre):
+    with st.expander("Opening tax position"):
+        st.caption("One aggregate cost base and acquisition date are allocated across the portfolio. This is an "
+                   "approximation if you bought at different times or prices.")
+        table["opening_cost_base"] = money("Total cost base", table["opening_cost_base"], f"{pre}outside_basis")
+        table["opening_acquired"] = date_fields(
+            "Acquisition date used for the opening portfolio", date.fromisoformat(table["opening_acquired"]),
+            f"{pre}acquired", 1950, date.fromisoformat(plan["plan"]["start_date"]).year)
+
+
+OUTSIDE_REBALANCING = "Outside super each rebalance sells overweight holdings, which realises capital gains tax."
+SUPER_REBALANCING = ("Inside super the switch itself is untaxed; the fund's own trading is covered by the realised-gains "
+                     "assumption below.")
+
+
+def super_balance(table, pre):
+    a, b = st.columns(2)
+    with a:
+        table["balance"] = money("Super balance today", table["balance"], f"{pre}super")
+    with b:
+        st.markdown("&nbsp;")
+        same = st.checkbox("Same balance at last 30 June", table["total_super_balance_prior_30_june"] == table["balance"],
+                           key=key(f"{pre}tsb_same"),
+                           help="The total super balance on the previous 30 June sets this year's contribution caps "
+                                "(carry-forward and non-concessional). Untick only if it differed from today's balance.")
+    if same:
+        table["total_super_balance_prior_30_june"] = table["balance"]
+    else:
+        table["total_super_balance_prior_30_june"] = money(
+            "Total super balance at last 30 June", table["total_super_balance_prior_30_june"], f"{pre}tsb")
+
+
+def realised_gains(plan):
+    plan["super"]["realised_gains"] = percent(
+        "Share of the fund's unrealised gains realised each year %", plan["super"]["realised_gains"], "super_realised",
+        low=0, high=100, step=5.0,
+        help="Super funds trade, so part of the growth in your balance is realised as capital gains each year. In "
+             "accumulation these are taxed at 15% after the one-third discount (10% effective); in the pension they "
+             "are tax-free. Both count towards Division 296 above a 3 million dollar balance. There is no published "
+             "turnover figure for funds: 20% is an assumption (gains held about five years on average). 0% realises "
+             "nothing and gives the lowest tax; 100% realises every year's gain.")
+
+
+def single_accounts(plan, names):
     left, right = st.columns(2, gap="medium")
     with left:
         with card("outside"):
@@ -548,77 +820,111 @@ def inputs_investments(plan):
             with a:
                 plan["outside"]["investment_balance"] = money("Investments today", plan["outside"]["investment_balance"],
                                                               "outside_value")
-                plan["outside"]["cash"] = money("Cash today", plan["outside"]["cash"], "cash")
+                cash_amount(plan)
             with b:
-                plan["outside"]["cash_buffer"] = money("Cash buffer kept uninvested", plan["outside"]["cash_buffer"], "buffer")
-                plan["outside"]["cash_interest"] = percent(
-                    "Interest on cash %/yr", plan["outside"]["cash_interest"], "cash_interest", low=-5, high=20, step=0.25,
-                    help="Assumed nominal rate on all outside cash, credited daily and taxed as income.")
-            saving = st.radio("Yearly additions from your pay until retirement", ["surplus", "fixed"],
-                              index=["surplus", "fixed"].index(plan["outside"]["saving"]), horizontal=True, key=key("saving"),
-                              format_func={"surplus": "Everything left after tax and spending", "fixed": "A fixed amount"}.get,
-                              help="Contributions come out of your pay each fortnight and stop at your retirement date. "
-                                   "After retirement all cash above the buffer is reinvested in this portfolio, such as "
-                                   "pension payments, distributions and interest you do not spend.")
-            plan["outside"]["saving"] = saving
-            if saving == "fixed":
-                plan["outside"]["contribution_per_year"] = money(
-                    "Yearly addition to outside investments", plan["outside"]["contribution_per_year"], "outside_contribution",
-                    help="Invested in equal amounts each fortnightly payday. Leftover pay stays in cash.")
-                plan["outside"]["contribution_indexed"] = st.checkbox(
-                    f"Increase it with inflation each 1 July ({plan['assumptions']['cpi_annual']:.1%} CPI)",
-                    plan["outside"]["contribution_indexed"], key=key("contribution_indexed"))
+                cash_buffer(plan)
+                cash_interest(plan)
+            if saving_mode(plan):
+                contribution(plan["outside"], "outside_contribution")
+                contribution_indexed(plan)
             st.markdown("**Portfolio mix**")
             plan["outside"]["weights"] = weights_editor(plan["outside"]["weights"], names, "outw")
-            plan["outside"]["rebalance"] = rebalance_choice(
-                plan["outside"]["rebalance"], "outside_rebalance",
-                "Outside super each rebalance sells overweight holdings, which realises capital gains tax.")
-            with st.expander("Opening tax position"):
-                st.caption("One aggregate cost base and acquisition date are allocated across the portfolio. This is an "
-                           "approximation if you bought at different times or prices.")
-                plan["outside"]["opening_cost_base"] = money("Total cost base", plan["outside"]["opening_cost_base"], "outside_basis")
-                plan["outside"]["opening_acquired"] = date_fields(
-                    "Acquisition date used for the opening portfolio", date.fromisoformat(plan["outside"]["opening_acquired"]),
-                    "acquired", 1950, date.fromisoformat(plan["plan"]["start_date"]).year)
+            plan["outside"]["rebalance"] = rebalance_choice(plan["outside"]["rebalance"], "outside_rebalance", OUTSIDE_REBALANCING)
+            opening_tax_position(plan, plan["outside"], "")
     with right:
         with card("super"):
             st.subheader("Inside super")
-            a, b = st.columns(2)
-            with a:
-                plan["super"]["balance"] = money("Super balance today", plan["super"]["balance"], "super")
-            with b:
-                st.markdown("&nbsp;")
-                same = st.checkbox("Same balance at last 30 June", plan["super"]["total_super_balance_prior_30_june"]
-                                   == plan["super"]["balance"], key=key("tsb_same"),
-                                   help="The total super balance on the previous 30 June sets this year's contribution caps "
-                                        "(carry-forward and non-concessional). Untick only if it differed from today's balance.")
-            if same:
-                plan["super"]["total_super_balance_prior_30_june"] = plan["super"]["balance"]
-            else:
-                plan["super"]["total_super_balance_prior_30_june"] = money(
-                    "Total super balance at last 30 June", plan["super"]["total_super_balance_prior_30_june"], "tsb")
+            super_balance(plan["super"], "")
             st.markdown("**Portfolio mix**")
             plan["super"]["weights"] = weights_editor(plan["super"]["weights"], names, "supw")
-            plan["super"]["rebalance"] = rebalance_choice(
-                plan["super"]["rebalance"], "super_rebalance",
-                "Inside super the switch itself is untaxed; the fund's own trading is covered by the realised-gains "
-                "assumption below.")
-            plan["super"]["realised_gains"] = percent(
-                "Share of the fund's unrealised gains realised each year %", plan["super"]["realised_gains"], "super_realised",
-                low=0, high=100, step=5.0,
-                help="Super funds trade, so part of the growth in your balance is realised as capital gains each year. In "
-                     "accumulation these are taxed at 15% after the one-third discount (10% effective); in the pension they "
-                     "are tax-free. Both count towards Division 296 above a 3 million dollar balance. There is no published "
-                     "turnover figure for funds: 20% is an assumption (gains held about five years on average). 0% realises "
-                     "nothing and gives the lowest tax; 100% realises every year's gain.")
-    compared_portfolios(plan, names)
+            plan["super"]["rebalance"] = rebalance_choice(plan["super"]["rebalance"], "super_rebalance", SUPER_REBALANCING)
+            realised_gains(plan)
+
+
+def own_mix(plan, table, kind, pre, names, first):
+    """A partner's or joint portfolio's mix: the first person's, or its own."""
+    kept = plan[kind]
+    if st.checkbox(f"The same mix as {'yours' if first == 'You' else whose(first)}",
+                   not table["weights"] and table["rebalance"] == "same", key=key(f"{pre}{kind}_same_mix"),
+                   help="Holds the same tickers in the same proportions, rebalanced the same way, and follows any change there."):
+        table["weights"], table["rebalance"] = {}, "same"
+        return
+    st.markdown("**Portfolio mix**")
+    table["weights"] = weights_editor(table["weights"] or kept["weights"], names, f"{pre}{kind}w")
+    current = kept["rebalance"] if table["rebalance"] == "same" else table["rebalance"]
+    table["rebalance"] = rebalance_choice(current, f"{pre}{kind}_rebalance",
+                                          OUTSIDE_REBALANCING if kind == "outside" else SUPER_REBALANCING)
+
+
+def couple_accounts(plan, names):
+    """A couple's cash, three outside portfolios (each person's and a joint one) and two super accounts."""
+    you, partner = people_names(plan)
+    joint, fixed = plan["joint"], plan["outside"]["saving"] == "fixed"
+    with card("cash"):
+        left, right = st.columns([1, 1.25], gap="large")
+        with left:
+            st.subheader("Cash")
+            a, b, c = st.columns(3)
+            with a:
+                cash_amount(plan)
+            with b:
+                cash_buffer(plan)
+            with c:
+                cash_interest(plan, CASH_HELP + " It is a shared account, so the interest is taxed half to each of you.")
+        with right:
+            st.subheader("Savings")
+            fixed = saving_mode(plan)
+            if fixed:
+                contribution_indexed(plan)
+            else:
+                joint["saving_share"] = percent(
+                    "Share of savings that goes to the joint portfolio %", joint["saving_share"], "joint_share", low=0, high=100,
+                    step=5, help="The rest goes to each person's own portfolio, in proportion to the pay (and later the pension "
+                                 "payments) each of you brought in.")
+    st.markdown("#### Outside super")
+    for column, name, table, pre in zip(st.columns(3, gap="medium"), (you, partner, "Joint"),
+                                        (plan["outside"], plan["partner"]["outside"], joint), ("", "p_", "j_")):
+        with column, card(f"{pre}outside"):
+            st.subheader("Joint" if pre == "j_" else whose(name), help=(
+                "Held in both names: distributions and capital gains are taxed half to each of you. Leave it at 0 if you have "
+                "none." if pre == "j_" else "Held in one name: its distributions and capital gains go on that person's tax return."))
+            table["investment_balance"] = money("Investments today", table["investment_balance"], f"{pre}outside_value")
+            if fixed:
+                contribution(table, f"{pre}outside_contribution", help=(
+                    "Invested in equal amounts each payday while either of you works." if pre == "j_" else
+                    f"Invested in equal amounts each payday while {called(name)} work{'' if name == 'You' else 's'}."))
+            if pre:
+                own_mix(plan, table, "outside", pre, names, you)
+            else:
+                st.markdown("**Portfolio mix**")
+                table["weights"] = weights_editor(table["weights"], names, "outw")
+                table["rebalance"] = rebalance_choice(table["rebalance"], "outside_rebalance", OUTSIDE_REBALANCING)
+            opening_tax_position(plan, table, pre)
+    st.markdown("#### Inside super")
+    for column, name, table, pre in zip(st.columns(2, gap="medium"), (you, partner), (plan["super"], plan["partner"]["super"]),
+                                        PREFIXES):
+        with column, card(f"{pre}super"):
+            st.subheader(whose(name))
+            super_balance(table, pre)
+            if pre:
+                own_mix(plan, table, "super", pre, names, you)
+            else:
+                st.markdown("**Portfolio mix**")
+                table["weights"] = weights_editor(table["weights"], names, "supw")
+                table["rebalance"] = rebalance_choice(table["rebalance"], "super_rebalance", SUPER_REBALANCING)
+    with card("superfund"):
+        st.subheader("Both super funds")
+        a, _ = st.columns(2, gap="medium")
+        with a:
+            realised_gains(plan)
 
 
 def compared_portfolios(plan, names):
     """Other portfolios to run beside the two mixes above, on the same market paths (ADR 0064)."""
     with card("portfolios"):
         st.subheader("Compare portfolios")
-        st.caption("Optional. Each portfolio added here replaces the outside mix, the super mix or both, and runs on "
+        st.caption("Optional. Each portfolio added here replaces the outside mix, the super mix or both"
+                   + (" for both of you and the joint portfolio" if is_couple(plan) else "") + ", and runs on "
                    "the same simulated market paths with every other input unchanged, so the differences come from the "
                    "portfolio alone. Each starts with today's balances and cost base already held in its mix: the tax "
                    "and cost of switching to it are not modelled.")
@@ -706,8 +1012,8 @@ def strategy_notes(spending, compare):
 
 def spending_rule_inputs(plan):
     """Which spending strategies to compare, how retirement spending starts, and each strategy's settings."""
-    spending = plan["spending"]
-    st.subheader("Spending strategies")
+    spending, couple = plan["spending"], is_couple(plan)
+    st.subheader("Spending strategies" if not couple else "Spending once you have both retired")
     st.caption("Tick one or more. Every ticked strategy runs on the same simulated market paths, with every other "
                "input unchanged, so the differences come from the strategy alone.")
     spending["compare"] = [rule for rule in RULE_LABELS
@@ -731,7 +1037,8 @@ def spending_rule_inputs(plan):
                                               "spend_retired", help="Rises with inflation like spending now.")
     elif spending["retirement"] == "percent":
         spending["retirement_percent"] = percent(
-            "Starting withdrawal rate: % of total wealth on your retirement date", spending["retirement_percent"],
+            "Starting withdrawal rate: % of total wealth on " + ("the day the second of you retires" if couple else
+                                                                 "your retirement date"), spending["retirement_percent"],
             "spend_rate", low=0.1, high=50, step=0.1,
             help="Total wealth is cash, outside investments and super. Each simulated path reaches retirement with "
                  "different wealth, so each gets its own dollar amount; the results show the range in today's dollars. "
@@ -758,16 +1065,51 @@ def spending_rule_inputs(plan):
                    "event log.")
 
 
+def between_retirements(plan):
+    """A couple's spending from the first retirement until the second (ADR 0070)."""
+    spending = plan["spending"]
+    both = all(holder["employment"]["annual_salary"] > 0 for holder in holders(plan))
+    labels = {"same": "The same as now", "amount": "A different amount"}
+    spending["one_retired"] = st.radio(
+        "While one of you has retired and the other still works", list(labels),
+        index=list(labels).index(spending["one_retired"]), horizontal=True, format_func=labels.get, key=key("one_retired"),
+        disabled=not both,
+        help="From the first retirement until the second. Spending strategies such as guardrails start when the second of you "
+             "retires." + ("" if both else " It needs a salary for each of you: with one earner, the household retires when "
+                                           "that person does."))
+    if spending["one_retired"] == "amount" and both:
+        spending["one_retired_annual"] = money("Spending in between (today's dollars a year)", spending["one_retired_annual"],
+                                               "spend_between", help="Rises with inflation like spending now.")
+
+
+def pension_inputs(holder, pre, couple=False):
+    """One person's account-based pension."""
+    pension = holder["pension"]
+    pension["start_age"] = int(st.number_input("Start pension at age (0 = never)", 0, 80, int(pension["start_age"]), 1,
+                                               key=key(f"{pre}pension_age"),
+                                               help="Needs retirement and age 60 or over, or age 65. An earlier age "
+                                                    "starts the pension when super becomes accessible."))
+    pension["transfer_all"] = st.checkbox("Move the whole super balance into the pension" if not couple else "Move all super into it",
+                                          pension["transfer_all"], key=key(f"{pre}all"),
+                                          help="The whole super balance moves into the pension, up to the transfer balance cap.")
+    if not pension["transfer_all"]:
+        pension["amount"] = money("Amount to move into the pension", pension["amount"], f"{pre}pension_amount")
+
+
 def inputs_retirement(plan):
     spending, cpi = plan["spending"], plan["assumptions"]["cpi_annual"]
     left, right = st.columns([1.25, 1], gap="medium")
     with left:
         with card("spending"):
             st.subheader("Spending")
+            couple = is_couple(plan)
             spending["annual"] = money("Spending now (today's dollars a year)", spending["annual"], "spend",
-                                       help="Everything you spend in a year, paid monthly from cash. All spending amounts "
+                                       help=("Everything the two of you spend" if couple else "Everything you spend")
+                                            + " in a year, paid monthly from cash. All spending amounts "
                                             f"are in today's dollars: each 1 July they rise with inflation ({cpi:.1%} CPI, "
                                             "Assumptions tab), so they buy the same every year.")
+            if couple:
+                between_retirements(plan)
             with st.expander("Spend more or less over time", expanded=spending["real_change"] != 0):
                 spending["real_change"] = percent(
                     "Real change in spending, % a year on top of inflation", spending["real_change"], "spend_real", low=-10,
@@ -780,41 +1122,48 @@ def inputs_retirement(plan):
             spending_rule_inputs(plan)
     with right:
         with card("abp"):
-            st.subheader("Account-based pension")
-            pension = plan["pension"]
-            pension["start_age"] = int(st.number_input("Start pension at age (0 = never)", 0, 80, int(pension["start_age"]), 1,
-                                                       key=key("pension_age"),
-                                                       help="Needs retirement and age 60 or over, or age 65. An earlier age "
-                                                            "starts the pension when super becomes accessible."))
-            pension["transfer_all"] = st.checkbox("Move the whole super balance into the pension",
-                                                  pension["transfer_all"], key=key("all"),
-                                                  help="Up to the transfer balance cap.")
-            if not pension["transfer_all"]:
-                pension["amount"] = money("Amount to move into the pension", pension["amount"], "pension_amount")
-            st.caption("Before super is accessible, spending is paid from cash and outside investments; any gap is a "
-                       "shortfall.")
+            st.subheader("Account-based pension" + ("s" if is_couple(plan) else ""))
+            if is_couple(plan):
+                for column, holder, pre, name in zip(st.columns(2, gap="medium"), holders(plan), PREFIXES, people_names(plan)):
+                    with column:
+                        st.markdown(f"**{name}**")
+                        pension_inputs(holder, pre, couple=True)
+                st.caption("Until one of you can reach super, spending is paid from pay, cash and outside investments; any gap "
+                           "is a shortfall.")
+            else:
+                pension_inputs(plan, "")
+                st.caption("Before super is accessible, spending is paid from cash and outside investments; any gap is a "
+                           "shortfall.")
         with card("agepension"):
             st.subheader("Age Pension")
-            person = plan["person"]
+            person, couple = plan["person"], is_couple(plan)
             st.caption(("You own the home you live in" if person["homeowner"] else "You do not own the home you live in")
-                       + " (set on the You tab), so the "
+                       + f" (set on the {'Home' if couple else 'You'} tab), so the "
                        + ("homeowner" if person["homeowner"] else "non-homeowner") + " assets limits apply.")
             person["other_assets"] = money("Other assessable assets (AUD)", person["other_assets"], "other_assets",
                                            help="Cars, caravans, home contents and other personal assets at what they would "
                                                 "sell for. They count in the assets test but are not invested.")
-            explain("From a fortnight after you turn 67 the planner works out the single Age Pension every fortnight: the "
+            explain("From a fortnight after the older of you turns 67 the planner works out the couple's Age Pension every "
+                    "fortnight, on everything the two of you hold except your home and on your combined income. Each of you "
+                    "who has turned 67 is paid half of what a couple would get, up to \\$933.00 a fortnight each today. "
+                    "**While one of you is under 67**, that person's wages and investments count, but super they have not "
+                    "started drawing as a pension does not. It is paid into cash and is partly taxable, and the seniors and "
+                    "pensioners tax offset applies at couple rates. It assumes you have both lived in Australia for at least "
+                    "10 years and claim on time." if couple else
+                    "From a fortnight after you turn 67 the planner works out the single Age Pension every fortnight: the "
                     "lower of the assets test (everything you hold except your home) and the income test (deemed income "
                     "on your investments and super, plus any wages after the Work Bonus). It is paid into cash and is "
                     "partly taxable, and the seniors and pensioners tax offset applies. It assumes you have lived in "
                     "Australia for at least 10 years and claim on time.", "How the Age Pension is modelled")
 
 
-def year_to_date_inputs(plan):
-    """This financial year before the start date: required for a start after 1 July (ADR 0036)."""
-    ytd = plan["year_to_date"]
+def year_to_date_inputs(plan, holder, pre, name=None):
+    """This financial year before the start date, for one person: required for a start after 1 July (ADR 0036)."""
+    ytd = holder["year_to_date"]
     start = date.fromisoformat(plan["plan"]["start_date"])
     midyear = (start.month, start.day) != (7, 1)
-    with st.expander("This financial year before the start date", expanded=midyear and not ytd["entered"]):
+    with st.expander("This financial year before the start date" + (f": {name}" if name else ""),
+                     expanded=midyear and not ytd["entered"]):
         st.caption("Tax is assessed on the whole financial year. A start after 1 July needs what already happened since "
                    "1 July, or the part year would be taxed as if it were the whole year and could show a false refund. "
                    "Last year's tax still to settle and employer super not yet received apply to any start.")
@@ -826,14 +1175,15 @@ def year_to_date_inputs(plan):
                   ("franked_dividends", "Franked dividends (cash)"), ("franking_credits", "Franking credits"),
                   ("age_pension", "Age Pension received"),
                   ("pending_employer_contributions", "Employer super earned but not yet received"))
-        for i, (name, label) in enumerate(fields):
+        for i, (field, label) in enumerate(fields):
             with (a if i % 2 == 0 else b):
-                ytd[name] = money(label, ytd[name], f"ytd_{name}")
+                ytd[field] = money(label, ytd[field], f"{pre}ytd_{field}")
         ytd["prior_year_tax"] = float(st.number_input(
             "Last year's tax still to settle (negative for a refund)", -1e8, 1e8, float(ytd["prior_year_tax"]), 100.0,
-            key=key("ytd_prior_year_tax"), format="%.0f", help="Due 31 October, or at the start date if that is later."))
-        ytd["entered"] = st.checkbox("These are my amounts for this financial year so far (zeros where none)", ytd["entered"],
-                                     key=key("ytd_entered"), disabled=not midyear and not ytd["entered"])
+            key=key(f"{pre}ytd_prior_year_tax"), format="%.0f", help="Due 31 October, or at the start date if that is later."))
+        ytd["entered"] = st.checkbox(("These are my amounts" if not name else f"These are {called_whose(name)} amounts")
+                                     + " for this financial year so far (zeros where none)", ytd["entered"],
+                                     key=key(f"{pre}ytd_entered"), disabled=not midyear and not ytd["entered"])
         notice("The start date is after 1 July: confirm these amounts before running."
                if midyear and not ytd["entered"] else None)
 
@@ -853,7 +1203,8 @@ def inputs_assumptions(plan):
                     "Years to simulate", 1, 60, int(plan["plan"]["years"]), 1, key=key("years"),
                     help="Runs can go past Age Pension age. Results only cover the years simulated, so run to an advanced "
                          "age (90 or more) to see the whole retirement, the Age Pension and the risk of ruin."))
-            year_to_date_inputs(plan)
+            for holder, pre, name in zip(holders(plan), PREFIXES, people_names(plan)):
+                year_to_date_inputs(plan, holder, pre, name if is_couple(plan) else None)
         with card("economy"):
             st.subheader("Economic assumptions")
             a, b = st.columns(2)
@@ -865,8 +1216,8 @@ def inputs_assumptions(plan):
             with b:
                 plan["assumptions"]["wage_growth_annual"] = percent(
                     "Wage growth %/yr", plan["assumptions"]["wage_growth_annual"], "wages", low=-10, high=20,
-                    help="Raises salary each year (if ticked on the You tab) and indexes contribution caps, MLS "
-                         "thresholds and the Age Pension's basic rate.")
+                    help=f"Raises salary each year (if ticked on the {next(iter(tabs_of(plan)))} tab) and indexes contribution "
+                         "caps, MLS thresholds and the Age Pension's basic rate.")
             st.caption("Tax and super rules are sourced for 2026-27; later years apply enacted changes and project indexed "
                        "thresholds with these assumptions (see docs/rules/au-projection.md).")
     with right:
@@ -895,12 +1246,14 @@ def inputs_assumptions(plan):
             # automatic count moves with free memory, so it is shown in the help instead.
             st.selectbox("Calculation cores", [0, *range(1, (os.cpu_count() or 1) + 1)], key="calculation_cores",
                          format_func=lambda n: "Automatic" if n == 0 else str(n),
-                         help="Worker processes for the daily ledgers. They run at below-normal priority, so other programs "
-                              f"stay responsive. Automatic leaves {CPU_HEADROOM} hardware threads free and keeps 4 GB of "
-                              "memory available; choose fewer for a quieter computer. This is a setting for this computer, "
-                              "not part of the plan file.")
+                         help="Worker processes for the daily ledgers, each using one hardware thread at below-normal priority. "
+                              "Automatic looks at how busy the computer is when a run starts and uses half of the threads other "
+                              "programs leave free, keeping 4 GB of memory available. Choose a number to use that many "
+                              "whatever else is running: more for a faster run, fewer for a quieter computer. This is a setting "
+                              "for this computer, not part of the plan file.")
             if not calculation_cores():
-                st.caption(f"Automatic uses {automatic_workers()} worker processes on this computer right now.")
+                st.caption(f"Automatic uses up to {most_workers()} of this computer's {os.cpu_count() or 1} threads, and fewer "
+                           "while other programs are busy.")
             block = plan["market"]["block_length"]
             explain(f"""
 Each simulated future is stitched together from **runs of real history**. The simulator picks a random trading day in
@@ -924,10 +1277,21 @@ observed history.
 """, "What is the average block length?")
 
 
+TABS = {"You": inputs_you, "Investments": inputs_investments, "Retirement": inputs_retirement, "Assumptions": inputs_assumptions}
+COUPLE_TABS = {"You both": inputs_both, "Home": inputs_home, "Investments": inputs_investments,
+               "Retirement": inputs_retirement, "Assumptions": inputs_assumptions}
+
+
+def tabs_of(plan) -> dict:
+    return COUPLE_TABS if is_couple(plan) else TABS
+
+
 def page(plan):
     """The Plan page. Every tab is drawn (inputs are cheap), so switching tabs needs no rerun of the inputs."""
+    tabs = tabs_of(plan)
+    if st.session_state.get("plan_tabs") not in (None, *tabs):  # the first tab has another name after a switch
+        st.session_state["plan_tabs"] = next(iter(tabs))
     # A keyed, tracked tab set keeps the open tab when a widget on it reruns the app.
-    tabs = st.tabs(["You", "Investments", "Retirement", "Assumptions"], key="plan_tabs", on_change="rerun")
-    for tab, draw_tab in zip(tabs, (inputs_you, inputs_investments, inputs_retirement, inputs_assumptions)):
+    for tab, draw_tab in zip(st.tabs(list(tabs), key="plan_tabs", on_change="rerun"), tabs.values()):
         with tab:
             draw_tab(plan)

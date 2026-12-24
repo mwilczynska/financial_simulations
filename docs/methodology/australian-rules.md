@@ -194,9 +194,10 @@ development, bring-forward thresholds and fixed totals, pension minimums,
 the transfer balance cap, Division 296 (the ATO worked examples) and fund tax. A further test
 requires every TOML parameter to appear in the register.
 
-These functions do not yet form an account ledger. They do not track tax
-instalments and assessment timing, rental property, trusts, couples, Age
-Pension, or the 2027 reforms. Whenever the ATO publishes the 2026-27 Medicare
+These functions are used by the [retirement ledger](retirement-ledger.md),
+which adds assessment timing, rental property and the
+[Age Pension](age-pension.md). `assess_couple` adds the rules that look at two
+people ([couples](couples.md#tax)). Tax instalments and trusts are not modelled. Whenever the ATO publishes the 2026-27 Medicare
 thresholds or other values change, update the TOML file, the register and
 the verification date in the same change.
 

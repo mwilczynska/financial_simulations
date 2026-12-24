@@ -11,10 +11,15 @@ store of downloaded tickers. ``market.currency`` says which currency returns
 are measured in: AUD converts US-dollar histories with the AUDUSD rate; USD
 converts Australian-dollar histories and applies the US-dollar returns to the
 Australian-dollar ledger as a stated proxy (ADR 0061).
+
+A plan is for one person or a couple (ADR 0070). The second person's sections sit under ``partner`` with the same names
+and fields as the first person's, so a function about one person takes the *holder* of those sections: the plan itself
+for the first person, ``plan["partner"]`` for the second (``holders``). Household sections exist once.
 """
 
 from dataclasses import replace
 from datetime import date, timedelta
+from functools import lru_cache
 from importlib.resources import files
 import json
 from math import isfinite
@@ -28,19 +33,20 @@ from financial_simulations.dates import as_date
 from financial_simulations.data.plan_markets import CURRENCIES, plan_markets, ticker_name
 from financial_simulations.markets.calendar import observation_calendar, observations_per_year
 from financial_simulations.markets.path import MarketPath
-from financial_simulations.retirement.ledger import (AssetIncome, Employment, Home, InvestmentProperty, LedgerScenario,
-                                                     Mortgage, OpeningYear, Parcel, Pension, Person, SpendingRule,
-                                                     WealthTarget)
+from financial_simulations.retirement.ledger import (AssetIncome, Employment, Home, InvestmentProperty,
+                                                     JointPortfolio, LedgerScenario, Mortgage, OpeningYear, Parcel, Partner,
+                                                     Pension, Person, SpendingRule, WealthTarget)
 from financial_simulations.rules.au.parameters import financial_year_of, load_ruleset
 from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
 from financial_simulations.rules.au.age_pension import maximum_rate
 from financial_simulations.rules.au.superannuation import access_date, add_business_days, birthday
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Version 2 had one spending.rule; version 3 lists the strategies to compare in spending.compare (ADR 0043). Version 4
-# adds market.currency, downloaded tickers and franking (ADR 0061); earlier files measured returns in USD. All read.
-READABLE_VERSIONS = (2, 3, 4)
+# adds market.currency, downloaded tickers and franking (ADR 0061); earlier files measured returns in USD. Version 5
+# adds a partner and a joint portfolio (ADR 0070); earlier files are for one person. All read.
+READABLE_VERSIONS = (2, 3, 4, 5)
 RULES_START = date(2026, 7, 1)
 REBALANCE = ("annual", "none")
 SAVING = ("surplus", "fixed")
@@ -57,6 +63,15 @@ PORTFOLIO_NAME = "Current"
 PORTFOLIO_NAME_LENGTH = 30
 # Share of an investment property's rent kept after vacancy and management (engineering judgement, ADR 0054).
 RENT_KEPT = 0.90
+# What the two people are called until they are given names, and the longest name (it labels chart lines and columns).
+PEOPLE_NAMES = ("You", "Partner")
+PERSON_NAME_LENGTH = 16
+# Household spending from the first retirement of a couple until the second: as before, or a different amount.
+ONE_RETIRED = ("same", "amount")
+# A partner's or joint portfolio can hold the first person's mix ("same") or its own.
+OWN_REBALANCE = ("same", *REBALANCE)
+# A couple's spare cash is invested once there is this much of it (ADR 0070). A single plan invests any amount.
+COUPLE_MINIMUM_INVESTMENT = 500.0
 
 
 class PlanError(ValueError):
@@ -75,6 +90,88 @@ class PlanError(ValueError):
 YEAR_TO_DATE = ("labour_income", "salary_sacrifice", "payg_withheld", "concessional_contributions",
                 "non_concessional_contributions", "other_taxable_income", "franked_dividends", "franking_credits",
                 "age_pension", "pending_employer_contributions", "prior_year_tax")
+
+
+# ------------------------------------------------------------------ one person or two
+
+
+def is_couple(plan: dict) -> bool:
+    return bool(plan.get("partner", {}).get("included"))
+
+
+def holders(plan: dict) -> tuple:
+    """Whoever holds a person's sections (person, employment, outside, super, pension, year_to_date): the plan itself,
+    then the partner's table for a couple."""
+    return (plan, plan["partner"]) if is_couple(plan) else (plan,)
+
+
+def people_names(plan: dict) -> tuple:
+    """What each person is called, the first person first."""
+    return tuple(holder["person"].get("name") or fallback for holder, fallback in zip(holders(plan), PEOPLE_NAMES))
+
+
+def whose(name: str) -> str:
+    """A name in the possessive, as a heading: "Your", "Sam's"."""
+    return "Your" if name == PEOPLE_NAMES[0] else f"{name}'s"
+
+
+def called(name: str) -> str:
+    """A name inside a sentence: "you", "your partner" (when no name was given), "Sam"."""
+    return {PEOPLE_NAMES[0]: "you", PEOPLE_NAMES[1]: "your partner"}.get(name, name)
+
+
+def called_whose(name: str) -> str:
+    """A name in the possessive inside a sentence: "your", "your partner's", "Sam's"."""
+    return "your" if name == PEOPLE_NAMES[0] else f"{called(name)}'s"
+
+
+def is_are(name: str) -> str:
+    """A name inside a sentence with its verb: "you are", "Sam is"."""
+    return f"{called(name)} {'are' if name == PEOPLE_NAMES[0] else 'is'}"
+
+
+def joint_used(plan: dict) -> bool:
+    """Whether a couple's plan has a joint portfolio: money in it today, or savings that will go to it."""
+    joint = plan.get("joint", {})
+    fixed = plan["outside"]["saving"] == "fixed"
+    return is_couple(plan) and bool(joint.get("investment_balance") or (
+        joint.get("contribution_per_year") if fixed else joint.get("saving_share")))
+
+
+def accounts(plan: dict) -> list:
+    """Every invested account with its mix worked out: ``owner`` (you, partner or joint), ``kind`` (outside or super),
+    ``balance``, ``weights`` and ``rebalance``. An empty mix, or ``same`` rebalancing, is the first person's."""
+    out = [{"owner": "you", "kind": kind, "balance": plan[kind]["investment_balance" if kind == "outside" else "balance"],
+            "weights": plan[kind]["weights"], "rebalance": plan[kind]["rebalance"]} for kind in ("outside", "super")]
+    if not is_couple(plan):
+        return out
+
+    def own(owner, kind, table, balance):
+        same = table.get("rebalance", "same") == "same"
+        return {"owner": owner, "kind": kind, "balance": balance, "weights": table["weights"] or plan[kind]["weights"],
+                "rebalance": plan[kind]["rebalance"] if same else table["rebalance"]}
+
+    partner, joint = plan["partner"], plan["joint"]
+    out.insert(1, own("partner", "outside", partner["outside"], partner["outside"]["investment_balance"]))
+    if joint_used(plan):
+        out.insert(2, own("joint", "outside", joint, joint["investment_balance"]))
+    return [*out, own("partner", "super", partner["super"], partner["super"]["balance"])]
+
+
+def example_partner() -> dict:
+    """An invented partner, for a plan that is turned into a couple's: every amount is a placeholder to replace."""
+    return {"included": True, "person": {"name": PEOPLE_NAMES[1], "date_of_birth": "1975-04-20", "retirement_age": 60},
+            "employment": {"annual_salary": 95000.0},
+            "outside": {"investment_balance": 0.0, "opening_cost_base": 0.0}, "super": {"balance": 280000.0},
+            "pension": {"start_age": 60}}
+
+
+def with_partner(plan: dict) -> None:
+    """Turn a plan into a couple's, in place: the partner it had before, or the invented one, completed with defaults.
+    Nothing is checked here; ``normalize_plan`` reports any problem."""
+    raw = {**(plan.get("partner") or example_partner()), "included": True}
+    start = plan["plan"]["start_date"]
+    plan["partner"], plan["joint"] = _couple(_Checker(), plan, raw, plan.get("joint") or {}, set(plan["assets"]), start)
 
 
 def default_plan() -> dict:
@@ -157,7 +254,7 @@ def normalize_plan(raw: dict) -> dict:
         raise PlanError(["plan: must be a table of sections"])
     c = _Checker()
     known = {"schema_version", "plan", "person", "employment", "assets", "outside", "super", "spending", "pension", "assumptions",
-             "market", "year_to_date", "mortgage", "investment_property", "home", "franking", "portfolios"}
+             "market", "year_to_date", "mortgage", "investment_property", "home", "franking", "portfolios", "partner", "joint"}
     c.problems += [f"{k}: unknown section" for k in raw if k not in known]
     version = raw.get("schema_version", SCHEMA_VERSION)
     if version not in READABLE_VERSIONS:
@@ -172,32 +269,32 @@ def normalize_plan(raw: dict) -> dict:
     meta, person, employment = section("plan"), section("person"), section("employment")
     outside, super_, spending, pension, assumptions, market = (section(n) for n in ("outside", "super", "spending", "pension", "assumptions", "market"))
     year_to_date, mortgage, investment = section("year_to_date"), section("mortgage"), section("investment_property")
-    home = section("home")
+    home, partner, joint = section("home"), section("partner"), section("joint")
     allowed = {"plan": {"name", "start_date", "years", "portfolio_name", "portfolio"},
-               "person": {"date_of_birth", "retirement_age", "private_hospital_cover", "homeowner", "other_assets",
-                          "weekly_rent", "retire_at_wealth", "retire_at_wealth_measure", "earliest_retirement_age",
-                          "retire_at_wealth_rule", "latest_retirement_age"},
-               "employment": {"annual_salary", "salary_sacrifice_per_year", "salary_sacrifice_percent", "salary_indexed",
-                              "first_payday"},
-               "outside": {"cash", "cash_buffer", "investment_balance", "opening_cost_base", "opening_acquired", "weights",
-                           "rebalance", "saving", "contribution_per_year", "contribution_indexed", "cash_interest"},
-               "super": {"balance", "weights", "rebalance", "total_super_balance_prior_30_june", "realised_gains"},
+               "person": {"private_hospital_cover", "homeowner", "other_assets", "weekly_rent", *OWN_FIELDS["person"]},
+               "employment": OWN_FIELDS["employment"],
+               "outside": {"cash", "cash_buffer", "saving", "contribution_indexed", "cash_interest", *OWN_FIELDS["outside"]},
+               "super": {"realised_gains", *OWN_FIELDS["super"]},
                "spending": {"annual", "annual_growth", "real_change", "retirement", "retirement_annual",
                             "retirement_percent", "rule", "compare", "minimum", "maximum", "guardrail_band", "guardrail_step",
-                            "ceiling", "floor"},
-               "pension": {"start_age", "transfer_all", "amount"},
+                            "ceiling", "floor", "one_retired", "one_retired_annual"},
+               "pension": OWN_FIELDS["pension"],
                "assumptions": {"cpi_annual", "wage_growth_annual", "planning_age"},
                "market": {"paths", "retirement_paths", "seed", "block_length", "currency"},
-               "year_to_date": {"entered", *YEAR_TO_DATE},
+               "year_to_date": OWN_FIELDS["year_to_date"],
                "mortgage": {"balance", "interest_rate", "years", "extra_share"},
                "home": {"value", "running_costs", "growth"},
                "investment_property": {"value", "weekly_rent", "loan", "growth", "interest_rate", "years",
                                        "interest_only_years", "running_costs", "losses_offset_salary",
-                                       "move_in_date"}}
+                                       "move_in_date", "owned_share"},
+               "partner": {"included", *OWN_FIELDS},
+               "joint": {"investment_balance", "opening_cost_base", "opening_acquired", "weights", "rebalance",
+                         "contribution_per_year", "saving_share"}}
     for name, table in (("plan", meta), ("person", person), ("employment", employment), ("outside", outside),
                         ("super", super_), ("spending", spending), ("pension", pension),
                         ("assumptions", assumptions), ("market", market), ("year_to_date", year_to_date),
-                        ("mortgage", mortgage), ("investment_property", investment), ("home", home)):
+                        ("mortgage", mortgage), ("investment_property", investment), ("home", home),
+                        ("partner", partner), ("joint", joint)):
         c.problems.extend(f"{name}.{key}: unknown field in schema version {SCHEMA_VERSION}"
                           for key in table if key not in allowed[name])
     plan = {"schema_version": SCHEMA_VERSION,
@@ -208,40 +305,15 @@ def normalize_plan(raw: dict) -> dict:
                      "portfolio_name": c.text(meta, "portfolio_name", "plan", PORTFOLIO_NAME)}}
     if plan["plan"]["start_date"] and as_date(plan["plan"]["start_date"]) < RULES_START:
         c.problems.append("plan.start_date: rules start on 2026-07-01")
-    plan["person"] = {"date_of_birth": c.day(person, "date_of_birth", "person"),
-                      "retirement_age": c.number(person, "retirement_age", "person", 60, low=18, high=80, integer=True),
+    # The household's part of [person]: the home is exempt from the Age Pension assets test; other_assets are cars,
+    # contents and the like. Hospital cover is for everyone in the household.
+    own = _own_person(c, person, "person", PEOPLE_NAMES[0])
+    plan["person"] = {"name": own.pop("name"), "date_of_birth": own.pop("date_of_birth"),
+                      "retirement_age": own.pop("retirement_age"),
                       "private_hospital_cover": c.flag(person, "private_hospital_cover", "person", True),
-                      # Age Pension assets test: the home is exempt; other_assets are cars, contents and the like.
                       "homeowner": c.flag(person, "homeowner", "person", True),
-                      "other_assets": c.number(person, "other_assets", "person", 0.0, low=0, high=1e8),
-                      # Retire once wealth reaches this many of today's dollars (ADR 0063); 0 retires at retirement_age,
-                      # which is otherwise the latest age. The measure is total or spendable wealth.
-                      "retire_at_wealth": c.number(person, "retire_at_wealth", "person", 0.0, low=0, high=1e10),
-                      "retire_at_wealth_measure": c.choice(person, "retire_at_wealth_measure", "person", "total",
-                                                           WEALTH_MEASURES),
-                      "earliest_retirement_age": c.number(person, "earliest_retirement_age", "person", 0, low=0, high=80,
-                                                          integer=True),
-                      # "either" retires at the target or retirement_age, whichever comes first; "both" (ADR 0066) only
-                      # once both are reached, so retirement_age is the earliest and latest_retirement_age the latest.
-                      "retire_at_wealth_rule": c.choice(person, "retire_at_wealth_rule", "person", "either",
-                                                        RETIREMENT_RULES),
-                      "latest_retirement_age": c.number(person, "latest_retirement_age", "person", 70, low=18, high=80,
-                                                        integer=True)}
-    # The bounds matter only with a target; without one the app greys them out, so they are not checked.
-    bounds = plan["person"]
-    if bounds["retire_at_wealth"] and bounds["retire_at_wealth_rule"] == "both":
-        if bounds["latest_retirement_age"] < bounds["retirement_age"]:
-            c.problems.append("person.latest_retirement_age: cannot be before person.retirement_age, the earliest age "
-                              "when retire_at_wealth_rule is \"both\"")
-    elif bounds["retire_at_wealth"] and bounds["earliest_retirement_age"] > bounds["retirement_age"]:
-        c.problems.append("person.earliest_retirement_age: cannot be after person.retirement_age, the latest age")
-    plan["employment"] = {"annual_salary": c.number(employment, "annual_salary", "employment", 0.0, low=0, high=1e8),
-                          "salary_sacrifice_per_year": c.number(employment, "salary_sacrifice_per_year", "employment", 0.0, low=0, high=1e7),
-                          "salary_sacrifice_percent": c.number(employment, "salary_sacrifice_percent", "employment", 0.0, low=0, high=1),
-                          "salary_indexed": c.flag(employment, "salary_indexed", "employment", True),
-                          "first_payday": c.day(employment, "first_payday", "employment", optional=True)}
-    if sacrifice_per_year(plan) > plan["employment"]["annual_salary"] + 1e-9:
-        c.problems.append("employment: salary sacrifice (dollars plus percentage) cannot exceed the salary")
+                      "other_assets": c.number(person, "other_assets", "person", 0.0, low=0, high=1e8), **own}
+    plan["employment"] = _own_employment(c, employment, "employment")
     assets, names = [], set()
     entries = raw.get("assets", [])
     if not isinstance(entries, list) or not entries:
@@ -271,25 +343,17 @@ def normalize_plan(raw: dict) -> dict:
             c.problems.append(f"franking.{name}: must be a share from 0 to 1")
         elif value > 0:
             plan["franking"][name] = float(value)
+    opened = plan["plan"]["start_date"]
+    held = _own_outside(c, outside, "outside", names, opened, REBALANCE)
     plan["outside"] = {"cash": c.number(outside, "cash", "outside", 0.0, low=0, high=1e9),
                        "cash_buffer": c.number(outside, "cash_buffer", "outside", 0.0, low=0, high=1e9),
-                       "investment_balance": c.number(outside, "investment_balance", "outside", 0.0, low=0, high=1e9),
-                       "opening_cost_base": c.number(outside, "opening_cost_base", "outside", 0.0, low=0, high=1e9),
-                       "opening_acquired": c.day(outside, "opening_acquired", "outside", plan["plan"]["start_date"]),
-                       "weights": c.weights(outside, "outside", names),
-                       "rebalance": c.choice(outside, "rebalance", "outside", "annual", REBALANCE),
+                       **{name: held[name] for name in ("investment_balance", "opening_cost_base", "opening_acquired", "weights",
+                                                        "rebalance")},
                        "saving": c.choice(outside, "saving", "outside", "surplus", SAVING),
-                       "contribution_per_year": c.number(outside, "contribution_per_year", "outside", 0.0, low=0, high=1e8),
+                       "contribution_per_year": held["contribution_per_year"],
                        "contribution_indexed": c.flag(outside, "contribution_indexed", "outside", True),
                        "cash_interest": c.number(outside, "cash_interest", "outside", 0.03, low=-0.05, high=0.2)}
-    if (plan["outside"]["opening_acquired"] and plan["plan"]["start_date"]
-            and plan["outside"]["opening_acquired"] > plan["plan"]["start_date"]):
-        c.problems.append("outside.opening_acquired: must be on or before plan.start_date")
-    plan["super"] = {"balance": c.number(super_, "balance", "super", 0.0, low=0, high=1e9),
-                     "weights": c.weights(super_, "super", names),
-                     "rebalance": c.choice(super_, "rebalance", "super", "annual", REBALANCE),
-                     "total_super_balance_prior_30_june": c.number(super_, "total_super_balance_prior_30_june", "super",
-                                                                   super_.get("balance", 0.0), low=0, high=1e9),
+    plan["super"] = {**_own_super(c, super_, "super", names, REBALANCE),
                      # Share of each super account's accumulated gain the fund realises each year (an assumption).
                      "realised_gains": c.number(super_, "realised_gains", "super", 0.2, low=0, high=1)}
     if plan["super"]["balance"] > 0 and not plan["super"]["weights"]:
@@ -313,7 +377,10 @@ def normalize_plan(raw: dict) -> dict:
     plan["spending"].update({
         "retirement": c.choice(spending, "retirement", "spending", legacy_start, RETIREMENT_START),
         "retirement_annual": c.number(spending, "retirement_annual", "spending", plan["spending"]["annual"], low=0, high=1e8),
-        "retirement_percent": c.number(spending, "retirement_percent", "spending", 0.04, low=0.001, high=0.5)})
+        "retirement_percent": c.number(spending, "retirement_percent", "spending", 0.04, low=0.001, high=0.5),
+        # A couple's spending from the first retirement until the second (today's dollars; ADR 0070).
+        "one_retired": c.choice(spending, "one_retired", "spending", "same", ONE_RETIRED),
+        "one_retired_annual": c.number(spending, "one_retired_annual", "spending", plan["spending"]["annual"], low=0, high=1e8)})
     if compare != ["fixed"] and plan["spending"]["retirement"] != "percent":
         # Market-responsive rules need a starting rate, and compared strategies must start from the same spending.
         c.problems.append('spending.retirement: market-responsive or compared strategies start from a percentage of '
@@ -357,6 +424,8 @@ def normalize_plan(raw: dict) -> dict:
         "interest_only_years": c.number(investment, "interest_only_years", "investment_property", 0.0, low=0, high=15),
         "running_costs": c.number(investment, "running_costs", "investment_property", 0.015, low=0, high=0.1),
         "losses_offset_salary": c.flag(investment, "losses_offset_salary", "investment_property", False),
+        # A couple's: the share the first person owns; the partner owns the rest. One person owns all of it.
+        "owned_share": c.number(investment, "owned_share", "investment_property", 0.5, low=0, high=1),
         # The day you move into it, or empty to keep it let for the whole run (ADR 0055).
         "move_in_date": c.day(investment, "move_in_date", "investment_property", optional=True)}
     estate = plan["investment_property"]
@@ -372,9 +441,7 @@ def normalize_plan(raw: dict) -> dict:
             c.problems.append("investment_property.move_in_date: enter the property's value")
         if plan["plan"].get("start_date") and estate["move_in_date"] <= plan["plan"]["start_date"]:
             c.problems.append("investment_property.move_in_date: must be after the plan's start date")
-    plan["pension"] = {"start_age": c.number(pension, "start_age", "pension", 0, low=0, high=80),
-                       "transfer_all": c.flag(pension, "transfer_all", "pension", True),
-                       "amount": c.number(pension, "amount", "pension", 0.0, low=0, high=1e9)}
+    plan["pension"] = _own_pension(c, pension, "pension")
     plan["assumptions"] = {"cpi_annual": c.number(assumptions, "cpi_annual", "assumptions", 0.025, low=-0.1, high=0.2),
                            "wage_growth_annual": c.number(assumptions, "wage_growth_annual", "assumptions", 0.035, low=-0.1, high=0.2)}
     # planning_age set the portfolio-only withdrawal rates, removed in ADR 0041; older files may still carry it.
@@ -395,19 +462,139 @@ def normalize_plan(raw: dict) -> dict:
     # A plan for one compared portfolio (``portfolio_plan``) carries ``plan.portfolio``; it is not part of a plan.
     if "portfolio" in meta and meta["portfolio"] not in portfolio_names(plan):
         c.problems.append(f"plan.portfolio: {meta['portfolio']} is not one of the compared portfolios")
-    # Activity from 1 July to the day before the start (ADR 0036). A start after 1 July must confirm these amounts,
-    # even when they are all zero, so that a part year is never assessed as if it were the whole year.
-    plan["year_to_date"] = {"entered": c.flag(year_to_date, "entered", "year_to_date", False),
-                            **{name: c.number(year_to_date, name, "year_to_date", 0.0,
-                                              low=-1e8 if name == "prior_year_tax" else 0, high=1e8)
-                               for name in YEAR_TO_DATE}}
-    start = plan["plan"]["start_date"]
-    if start and as_date(start).timetuple()[1:3] != (7, 1) and not plan["year_to_date"]["entered"]:
-        c.problems.append("year_to_date.entered: a start after 1 July needs this financial year's income, withholding and "
-                          "contributions so far; enter them (zeros if there were none) and set entered = true")
+    plan["year_to_date"] = _own_year_to_date(c, year_to_date, "year_to_date", opened)
+    plan["partner"], plan["joint"] = _couple(c, plan, partner, joint, names, opened)
     if c.problems:
         raise PlanError(c.problems)
     return plan
+
+
+# The fields of each section a person has their own of (``holders``). [outside], [super] and [person] also have fields
+# of the household's.
+OWN_FIELDS = {
+    "person": {"name", "date_of_birth", "retirement_age", "retire_at_wealth", "retire_at_wealth_measure",
+               "earliest_retirement_age", "retire_at_wealth_rule", "latest_retirement_age"},
+    "employment": {"annual_salary", "salary_sacrifice_per_year", "salary_sacrifice_percent", "salary_indexed", "first_payday"},
+    "outside": {"investment_balance", "opening_cost_base", "opening_acquired", "weights", "rebalance", "contribution_per_year"},
+    "super": {"balance", "weights", "rebalance", "total_super_balance_prior_30_june"},
+    "pension": {"start_age", "transfer_all", "amount"},
+    "year_to_date": {"entered", *YEAR_TO_DATE}}
+
+
+def _own_person(c, person, path, name) -> dict:
+    """One person's own part of [person]: name, birth date and when they retire."""
+    own = {"name": c.text(person, "name", path, name),
+           "date_of_birth": c.day(person, "date_of_birth", path),
+           "retirement_age": c.number(person, "retirement_age", path, 60, low=18, high=80, integer=True),
+           # Retire once wealth reaches this many of today's dollars (ADR 0063); 0 retires at retirement_age,
+           # which is otherwise the latest age. The measure is total or spendable wealth, a couple's together.
+           "retire_at_wealth": c.number(person, "retire_at_wealth", path, 0.0, low=0, high=1e10),
+           "retire_at_wealth_measure": c.choice(person, "retire_at_wealth_measure", path, "total", WEALTH_MEASURES),
+           "earliest_retirement_age": c.number(person, "earliest_retirement_age", path, 0, low=0, high=80, integer=True),
+           # "either" retires at the target or retirement_age, whichever comes first; "both" (ADR 0066) only
+           # once both are reached, so retirement_age is the earliest and latest_retirement_age the latest.
+           "retire_at_wealth_rule": c.choice(person, "retire_at_wealth_rule", path, "either", RETIREMENT_RULES),
+           "latest_retirement_age": c.number(person, "latest_retirement_age", path, 70, low=18, high=80, integer=True)}
+    if len(own["name"]) > PERSON_NAME_LENGTH:
+        c.problems.append(f"{path}.name: at most {PERSON_NAME_LENGTH} characters")
+    # The bounds matter only with a target; without one the app greys them out, so they are not checked.
+    if own["retire_at_wealth"] and own["retire_at_wealth_rule"] == "both":
+        if own["latest_retirement_age"] < own["retirement_age"]:
+            c.problems.append(f"{path}.latest_retirement_age: cannot be before {path}.retirement_age, the earliest age "
+                              "when retire_at_wealth_rule is \"both\"")
+    elif own["retire_at_wealth"] and own["earliest_retirement_age"] > own["retirement_age"]:
+        c.problems.append(f"{path}.earliest_retirement_age: cannot be after {path}.retirement_age, the latest age")
+    return own
+
+
+def _own_employment(c, employment, path) -> dict:
+    own = {"annual_salary": c.number(employment, "annual_salary", path, 0.0, low=0, high=1e8),
+           "salary_sacrifice_per_year": c.number(employment, "salary_sacrifice_per_year", path, 0.0, low=0, high=1e7),
+           "salary_sacrifice_percent": c.number(employment, "salary_sacrifice_percent", path, 0.0, low=0, high=1),
+           "salary_indexed": c.flag(employment, "salary_indexed", path, True),
+           "first_payday": c.day(employment, "first_payday", path, optional=True)}
+    if sacrifice_per_year({"employment": own}) > own["annual_salary"] + 1e-9:
+        c.problems.append(f"{path}: salary sacrifice (dollars plus percentage) cannot exceed the salary")
+    return own
+
+
+def _own_outside(c, outside, path, names, start, rebalance) -> dict:
+    """One outside portfolio: what is in it today, its tax position, its mix and its fixed yearly addition."""
+    own = {"investment_balance": c.number(outside, "investment_balance", path, 0.0, low=0, high=1e9),
+           "opening_cost_base": c.number(outside, "opening_cost_base", path, 0.0, low=0, high=1e9),
+           "opening_acquired": c.day(outside, "opening_acquired", path, start),
+           "weights": c.weights(outside, path, names),
+           "rebalance": c.choice(outside, "rebalance", path, rebalance[0], rebalance),
+           "contribution_per_year": c.number(outside, "contribution_per_year", path, 0.0, low=0, high=1e8)}
+    if own["opening_acquired"] and start and own["opening_acquired"] > start:
+        c.problems.append(f"{path}.opening_acquired: must be on or before plan.start_date")
+    return own
+
+
+def _own_super(c, super_, path, names, rebalance) -> dict:
+    return {"balance": c.number(super_, "balance", path, 0.0, low=0, high=1e9),
+            "weights": c.weights(super_, path, names),
+            "rebalance": c.choice(super_, "rebalance", path, rebalance[0], rebalance),
+            "total_super_balance_prior_30_june": c.number(super_, "total_super_balance_prior_30_june", path,
+                                                          super_.get("balance", 0.0), low=0, high=1e9)}
+
+
+def _own_pension(c, pension, path) -> dict:
+    return {"start_age": c.number(pension, "start_age", path, 0, low=0, high=80),
+            "transfer_all": c.flag(pension, "transfer_all", path, True),
+            "amount": c.number(pension, "amount", path, 0.0, low=0, high=1e9)}
+
+
+def _own_year_to_date(c, year_to_date, path, start) -> dict:
+    """Activity from 1 July to the day before the start (ADR 0036). A start after 1 July must confirm these amounts,
+    even when they are all zero, so that a part year is never assessed as if it were the whole year."""
+    own = {"entered": c.flag(year_to_date, "entered", path, False),
+           **{name: c.number(year_to_date, name, path, 0.0, low=-1e8 if name == "prior_year_tax" else 0, high=1e8)
+              for name in YEAR_TO_DATE}}
+    if start and as_date(start).timetuple()[1:3] != (7, 1) and not own["entered"]:
+        c.problems.append(f"{path}.entered: a start after 1 July needs this financial year's income, withholding and "
+                          "contributions so far; enter them (zeros if there were none) and set entered = true")
+    return own
+
+
+def _couple(c, plan, partner, joint, names, start) -> tuple[dict, dict]:
+    """``partner`` and ``joint`` checked, or two empty tables for a plan that never had a partner.
+
+    A partner who is not ``included`` is kept in the file, so that a plan can switch between one person and two, but
+    nothing about them is checked.
+    """
+    if not partner:
+        if joint:
+            c.problems.append("joint: a joint portfolio needs a partner")
+        return {}, {}
+    included = c.flag(partner, "included", "partner", True)
+    check = c if included else _Checker()
+    tables = {}
+    for name in OWN_FIELDS:
+        table = partner.get(name, {})
+        if not isinstance(table, dict):
+            check.problems.append(f"partner.{name}: must be a table")
+            table = {}
+        check.problems.extend(f"partner.{name}.{key}: unknown field in schema version {SCHEMA_VERSION}"
+                              for key in table if key not in OWN_FIELDS[name])
+        tables[name] = table
+    own = {"included": included,
+           "person": _own_person(check, tables["person"], "partner.person", PEOPLE_NAMES[1]),
+           "employment": _own_employment(check, tables["employment"], "partner.employment"),
+           "outside": _own_outside(check, tables["outside"], "partner.outside", names, start, OWN_REBALANCE),
+           "super": _own_super(check, tables["super"], "partner.super", names, OWN_REBALANCE),
+           "pension": _own_pension(check, tables["pension"], "partner.pension"),
+           "year_to_date": _own_year_to_date(check, tables["year_to_date"], "partner.year_to_date", start)}
+    if own["person"]["name"].casefold() == plan["person"]["name"].casefold():
+        check.problems.append("partner.person.name: the two people need different names")
+    for holder, path in ((plan, ""), (own, "partner.")):
+        if holder["person"]["retire_at_wealth"] and not holder["employment"]["annual_salary"]:
+            check.problems.append(f"{path}person.retire_at_wealth: a wealth target decides when someone stops work, so it "
+                                  "needs a salary")
+    shared = {**_own_outside(check, joint, "joint", names, start, OWN_REBALANCE),
+              # The share of the spare cash the two people bring in that is invested here (surplus saving).
+              "saving_share": check.number(joint, "saving_share", "joint", 0.0, low=0, high=1)}
+    return own, shared
 
 
 # ------------------------------------------------------------------ files
@@ -478,9 +665,18 @@ def portfolio_plan(plan: dict, name: str) -> dict:
         raise ValueError(f"{name} is not one of the plan's compared portfolios.")
     marked = {**plan, "plan": {**plan["plan"], "portfolio": name}}
     for entry in plan.get("portfolios", ()):
-        if entry["name"] == name:
-            return {**marked, **{account: {**plan[account], "weights": dict(entry[account] or plan[account]["weights"])}
-                                 for account in ("outside", "super")}}
+        if entry["name"] != name:
+            continue
+        marked.update({account: {**plan[account], "weights": dict(entry[account] or plan[account]["weights"])}
+                       for account in ("outside", "super")})
+        if is_couple(plan):
+            # A compared mix is held by both people, and in the joint portfolio: an empty mix is the first person's.
+            replaced = [account for account in ("outside", "super") if entry[account]]
+            marked["partner"] = {**plan["partner"], **{account: {**plan["partner"][account], "weights": {}}
+                                                       for account in replaced}}
+            if "outside" in replaced:
+                marked["joint"] = {**plan["joint"], "weights": {}}
+        return marked
     return marked
 
 
@@ -517,14 +713,23 @@ def plan_to_toml(plan: dict) -> str:
     if plan["franking"]:
         lines.append(f"franking = {_toml_value(plan['franking'])}")
     lines.append("")
+    couple_only = set() if plan["partner"] else {("person", "name"), ("spending", "one_retired"),
+                                                 ("spending", "one_retired_annual"), ("investment_property", "owned_share")}
+
+    def table(name, values):
+        lines.append(f"[{name}]")
+        lines.extend(f"{key} = {_toml_value(value)}" for key, value in values.items()
+                     if value is not None and (name, key) not in couple_only)
+        lines.append("")
+
     for section in ("plan", "person", "employment", "outside", "super", "spending", "home", "mortgage", "investment_property",
                     "pension", "assumptions", "market", "year_to_date"):
-        lines.append(f"[{section}]")
-        for key, value in plan[section].items():
-            if value is None:
-                continue
-            lines.append(f"{key} = {_toml_value(value)}")
-        lines.append("")
+        table(section, plan[section])
+    if plan["partner"]:
+        table("partner", {"included": plan["partner"]["included"]})
+        for section in OWN_FIELDS:
+            table(f"partner.{section}", plan["partner"][section])
+        table("joint", plan["joint"])
     for entry in plan["portfolios"]:
         lines.append("[[portfolios]]")
         lines += [f"{key} = {_toml_value(value)}" for key, value in entry.items() if value]
@@ -552,9 +757,9 @@ OLDEST_AGE = 110  # the planning age's upper bound; runs stop the day before thi
 
 
 def latest_supported_end(plan: dict) -> date:
-    """The day before the person's 110th birthday. Age Pension and SAPTO are modelled, so runs can pass Age
+    """The day before the older person's 110th birthday. Age Pension and SAPTO are modelled, so runs can pass Age
     Pension age."""
-    return birthday(plan["person"]["date_of_birth"], OLDEST_AGE) - timedelta(days=1)
+    return min(birthday(holder["person"]["date_of_birth"], OLDEST_AGE) for holder in holders(plan)) - timedelta(days=1)
 
 
 def horizon(plan: dict) -> tuple[date, date, bool]:
@@ -602,40 +807,43 @@ def build_inputs(plan: dict, *, market=None, returns=None):
         returns = np.expm1(np.log1p(rates)[None, :] * gaps)
         notes.append("This reference path uses each ticker's full-sample CAGR at a constant calendar-day rate.")
     path = MarketPath(dates, tuple(names), returns, "AUD")
-    person = Person(plan["person"]["date_of_birth"],
-                    retirement_date=birthday(plan["person"]["date_of_birth"], retirement_window(plan)[1]),
-                    private_hospital_cover=plan["person"]["private_hospital_cover"], homeowner=plan["person"]["homeowner"],
-                    other_assets=plan["person"]["other_assets"])
-    employment = None
-    if plan["employment"]["annual_salary"] > 0:
-        first = plan["employment"]["first_payday"] or next(d for d in pd.date_range(start, periods=7).date if d.weekday() == 3).isoformat()
-        growth = plan["assumptions"]["wage_growth_annual"] if plan["employment"]["salary_indexed"] else 0.0
-        employment = Employment(plan["employment"]["annual_salary"], first, sacrifice_per_year(plan) / 26, annual_growth=growth)
-    years = project_rulesets(load_ruleset("2026-27"), financial_year_of(end),
-                             ProjectionAssumptions(plan["assumptions"]["cpi_annual"], plan["assumptions"]["wage_growth_annual"]))
-    opening = opening_year(plan, start, years[financial_year_of(start)])
-    pension, access = _pension(plan, person, start, years)
-    target = wealth_target(plan)
-    if target is not None:
-        measure = "total wealth" if target.measure == "total" else "spendable wealth (without an investment property)"
-        earliest, latest = retirement_window(plan)
-        notes.append(f"Retirement is the day after {measure} first closes at or above {target.amount:,.0f} dollars "
-                     "(today's dollars), found on each market path separately"
-                     + (f", not before age {earliest}" if earliest else "") + f" and no later than age {latest}.")
-    if pension is not None and pension.commence > max(start, birthday(person.born, int(plan["pension"]["start_age"]))):
-        # A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032).
-        if target is None:
-            notes.append(f"The pension was set to start at age {int(plan['pension']['start_age'])}, before super becomes "
-                         f"accessible on {access:%d %B %Y}. It starts on that day instead; a transition-to-retirement "
-                         "pension while still working is not modelled.")
-        else:
-            notes.append(f"The pension is set to start at age {int(plan['pension']['start_age'])}. On a path that retires "
-                         f"after that age it starts on the retirement date, and no later than {access:%d %B %Y}; a "
-                         "transition-to-retirement pension while still working is not modelled.")
+    held, called = holders(plan), people_names(plan)
+    couple = len(held) > 1
+    people = [_ledger_person(plan, holder) for holder in held]
+    employments = [_employment(plan, holder, start) for holder in held]
+    years = dict(_projected_rules(financial_year_of(end), plan["assumptions"]["cpi_annual"],
+                                  plan["assumptions"]["wage_growth_annual"]))
+    openings = [opening_year(holder, start, years[financial_year_of(start)], couple=couple) for holder in held]
+    pensions = []
+    for holder, person, name in zip(held, people, called):
+        pension, access = _pension(holder, person, start, years)
+        pensions.append(pension)
+        target = wealth_target(plan, holder)
+        if target is not None:
+            measure = "total wealth" if target.measure == "total" else "spendable wealth (without an investment property)"
+            measure = f"the household's {measure}" if couple else measure
+            earliest, latest = retirement_window(holder)
+            notes.append((f"{name}: retirement" if couple else "Retirement")
+                         + f" is the day after {measure} first closes at or above {target.amount:,.0f} dollars "
+                         "(today's dollars), found on each market path separately"
+                         + (f", not before age {earliest}" if earliest else "") + f" and no later than age {latest}.")
+        if pension is not None and pension.commence > max(start, birthday(person.born, int(holder["pension"]["start_age"]))):
+            # A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032).
+            subject = f"{whose(name)} pension" if couple else "The pension"
+            if target is None:
+                notes.append(f"{subject} was set to start at age {int(holder['pension']['start_age'])}, before super becomes "
+                             f"accessible on {access:%d %B %Y}. It starts on that day instead; a transition-to-retirement "
+                             "pension while still working is not modelled.")
+            else:
+                notes.append(f"{subject} is set to start at age {int(holder['pension']['start_age'])}. On a path that retires "
+                             f"after that age it starts on the retirement date, and no later than {access:%d %B %Y}; a "
+                             "transition-to-retirement pension while still working is not modelled.")
+    person, employment, opening, pension = people[0], employments[0], openings[0], pensions[0]
     # Loans are repaid fortnightly on paydays, so pay arrives first; with no salary, every fortnight from the start.
     first_repayment = start
-    if employment is not None:
-        first_repayment = employment.first_payday
+    paid = next((each for each in employments if each is not None), None)
+    if paid is not None:
+        first_repayment = paid.first_payday
         while first_repayment < start:
             first_repayment += timedelta(days=14)
     mortgage = None
@@ -656,12 +864,12 @@ def build_inputs(plan: dict, *, market=None, returns=None):
                                                  rent_growth=plan["assumptions"]["cpi_annual"],
                                                  losses_offset_other_income=estate["losses_offset_salary"],
                                                  move_in=estate["move_in_date"],
-                                                 home_running_costs=plan["home"]["running_costs"])
+                                                 home_running_costs=plan["home"]["running_costs"],
+                                                 owned_share=estate["owned_share"] if couple else 1.0)
+    fixed = plan["outside"]["saving"] == "fixed"
     scenario = LedgerScenario(
         person, outside_cash=plan["outside"]["cash"], cash_buffer=plan["outside"]["cash_buffer"],
-        outside_parcels=tuple(Parcel(ticker, plan["outside"]["investment_balance"] * weight,
-                                     plan["outside"]["opening_cost_base"] * weight, plan["outside"]["opening_acquired"])
-                              for ticker, weight in plan["outside"]["weights"].items() if plan["outside"]["investment_balance"] * weight > 0),
+        outside_parcels=_parcels(plan["outside"], plan["outside"]["weights"]),
         outside_weights=plan["outside"]["weights"],
         super_units={a: plan["super"]["balance"] * w for a, w in plan["super"]["weights"].items()},
         super_weights=plan["super"]["weights"],
@@ -678,38 +886,87 @@ def build_inputs(plan: dict, *, market=None, returns=None):
                                    bound_growth=plan["assumptions"]["cpi_annual"]),
         pension=pension, tsb_prior_30_june=plan["super"]["total_super_balance_prior_30_june"],
         outside_rebalance=plan["outside"]["rebalance"] == "annual", super_rebalance=plan["super"]["rebalance"] == "annual",
-        outside_contribution_per_payday=(plan["outside"]["contribution_per_year"] / 26 if plan["outside"]["saving"] == "fixed"
-                                         else None),
+        outside_contribution_per_payday=plan["outside"]["contribution_per_year"] / 26 if fixed else None,
         outside_contribution_growth=plan["assumptions"]["cpi_annual"] if plan["outside"]["contribution_indexed"] else 0.0,
         cash_interest=plan["outside"]["cash_interest"], payg_withholding=True,
         age_pension=True, super_realised_gains=plan["super"]["realised_gains"], end_date=end,
         opening_year=opening, mortgage=mortgage, investment_property=investment_property, home=home,
         rent_paid_weekly=plan["person"]["weekly_rent"], rent_paid_growth=plan["assumptions"]["cpi_annual"])
+    if couple:
+        mixes = {(account["owner"], account["kind"]): account for account in accounts(plan)}
+        partner, outside, inside = plan["partner"], mixes["partner", "outside"], mixes["partner", "super"]
+        joint = mixes.get(("joint", "outside"))
+        scenario = replace(
+            scenario, minimum_investment=COUPLE_MINIMUM_INVESTMENT,
+            one_retired_spending=(plan["spending"]["one_retired_annual"] if plan["spending"]["one_retired"] == "amount" else None),
+            partner=Partner(
+                people[1], _parcels(partner["outside"], outside["weights"]), outside["weights"], outside["rebalance"] == "annual",
+                partner["outside"]["contribution_per_year"] / 26 if fixed else 0.0,
+                {a: partner["super"]["balance"] * w for a, w in inside["weights"].items()}, inside["weights"],
+                inside["rebalance"] == "annual", employments[1], pension=pensions[1],
+                tsb_prior_30_june=partner["super"]["total_super_balance_prior_30_june"], opening_year=openings[1]),
+            joint=joint and JointPortfolio(_parcels(plan["joint"], joint["weights"]), joint["weights"],
+                                           joint["rebalance"] == "annual",
+                                           plan["joint"]["contribution_per_year"] / 26 if fixed else 0.0,
+                                           0.0 if fixed else plan["joint"]["saving_share"]))
     return path, scenario, years, notes
 
 
-def _pension(plan: dict, person: Person, start: date, years: dict):
-    """The plan's account-based pension for a person's retirement date, and the date super becomes accessible.
+@lru_cache(maxsize=8)
+def _projected_rules(through: str, cpi: float, wage_growth: float) -> dict:
+    """The rule sets from 2026-27 to ``through``. Every path of a run uses the same ones, so they are worked out once in
+    each process; nothing changes a rule set once made."""
+    return project_rulesets(load_ruleset("2026-27"), through, ProjectionAssumptions(cpi, wage_growth))
+
+
+def _ledger_person(plan: dict, holder: dict) -> Person:
+    """A person as the ledger takes them, retiring at the latest age of their window. The home, hospital cover and
+    other assets are the household's; the ledger reads the first person's and adds other assets, so they go there."""
+    household, born = plan["person"], holder["person"]["date_of_birth"]
+    return Person(born, retirement_date=birthday(born, retirement_window(holder)[1]),
+                  private_hospital_cover=household["private_hospital_cover"], homeowner=household["homeowner"],
+                  other_assets=household["other_assets"] if holder is plan else 0.0)
+
+
+def _employment(plan: dict, holder: dict, start: date) -> Employment | None:
+    work = holder["employment"]
+    if work["annual_salary"] <= 0:
+        return None
+    first = work["first_payday"] or next(d for d in pd.date_range(start, periods=7).date if d.weekday() == 3).isoformat()
+    growth = plan["assumptions"]["wage_growth_annual"] if work["salary_indexed"] else 0.0
+    return Employment(work["annual_salary"], first, sacrifice_per_year(holder) / 26, annual_growth=growth)
+
+
+def _parcels(table: dict, weights: dict) -> tuple:
+    """A portfolio's opening parcels: today's value and cost base spread over its mix, all bought on one date."""
+    return tuple(Parcel(ticker, table["investment_balance"] * weight, table["opening_cost_base"] * weight,
+                        table["opening_acquired"])
+                 for ticker, weight in weights.items() if table["investment_balance"] * weight > 0)
+
+
+def _pension(holder: dict, person: Person, start: date, years: dict):
+    """One person's account-based pension for a retirement date, and the date their super becomes accessible.
 
     A pension before super is accessible would be transition to retirement, which is not modelled (ADR 0032), so it
     starts on the later of the age asked for and the access date.
     """
     access = access_date(person.born, next(iter(years.values())), person.retirement_date)
-    if plan["pension"]["start_age"] <= 0:
+    if holder["pension"]["start_age"] <= 0:
         return None, access
-    requested = max(start, birthday(plan["person"]["date_of_birth"], int(plan["pension"]["start_age"])))
-    return Pension(max(requested, access), None if plan["pension"]["transfer_all"] else plan["pension"]["amount"]), access
+    requested = max(start, birthday(holder["person"]["date_of_birth"], int(holder["pension"]["start_age"])))
+    return Pension(max(requested, access), None if holder["pension"]["transfer_all"] else holder["pension"]["amount"]), access
 
 
-def retirement_window(plan: dict) -> tuple[int, int]:
-    """The earliest and latest ages retirement may fall on, as ``(earliest, latest)``; an earliest of 0 is none.
+def retirement_window(holder: dict) -> tuple[int, int]:
+    """The earliest and latest ages one person's retirement may fall on, as ``(earliest, latest)``; an earliest of 0 is
+    none. ``holder`` is the plan for the first person or its partner table (``holders``).
 
     Without a wealth target the person retires at ``retirement_age``, the latest. With one (ADR 0063) under the
     ``either`` rule the target retires them from ``earliest_retirement_age`` and ``retirement_age`` is the latest;
     under ``both`` (ADR 0066) the target retires them from ``retirement_age`` and ``latest_retirement_age`` is the
     latest.
     """
-    person = plan["person"]
+    person = holder["person"]
     if not person.get("retire_at_wealth"):
         return 0, person["retirement_age"]
     if person.get("retire_at_wealth_rule", "either") == "both":
@@ -717,36 +974,69 @@ def retirement_window(plan: dict) -> tuple[int, int]:
     return person.get("earliest_retirement_age", 0), person["retirement_age"]
 
 
-def wealth_target(plan: dict) -> WealthTarget | None:
-    """The plan's wealth target for retirement (ADR 0063), or ``None`` when it retires at ``retirement_age`` only.
+def has_target(plan: dict) -> bool:
+    """Whether anyone in the plan retires at a wealth target, so that retirement dates differ from path to path."""
+    return any(holder["person"].get("retire_at_wealth") for holder in holders(plan))
+
+
+def earners(plan: dict) -> tuple:
+    """The people whose retirement decides when the household retires: one person, or whoever of a couple has a salary
+    (both, when neither has)."""
+    held = holders(plan)
+    paid = tuple(holder for holder in held if holder["employment"]["annual_salary"] > 0)
+    return paid if len(held) > 1 and paid else held
+
+
+def latest_retirement(plan: dict) -> date:
+    """The latest day on which the household can retire: the later of a couple's latest birthdays, among the earners."""
+    return max(birthday(holder["person"]["date_of_birth"], retirement_window(holder)[1]) for holder in earners(plan))
+
+
+def wealth_target(plan: dict, holder: dict | None = None) -> WealthTarget | None:
+    """A person's wealth target for retirement (ADR 0063), or ``None`` when they retire at ``retirement_age`` only.
 
     The amount is in today's dollars, so the target rises with the inflation assumption by exact days, as balances
-    are deflated for reporting (``real.stock_deflator``). Its window is ``retirement_window``.
+    are deflated for reporting (``real.stock_deflator``). Its window is ``retirement_window``. ``holder`` is the
+    person's own sections (``holders``); the first person when not given.
     """
-    person = plan["person"]
+    holder = holder or plan
+    person = holder["person"]
     if not person.get("retire_at_wealth"):
         return None
-    earliest = retirement_window(plan)[0]
+    earliest = retirement_window(holder)[0]
     return WealthTarget(person["retire_at_wealth"], plan["assumptions"]["cpi_annual"],
                         person.get("retire_at_wealth_measure", "total"),
                         birthday(person["date_of_birth"], earliest) if earliest else None)
 
 
-def retiring_on(plan: dict, scenario: LedgerScenario, years: dict, day: date) -> LedgerScenario:
-    """``build_inputs``' scenario with the retirement date moved to ``day``: the pension's start follows the date
-    super becomes accessible, which depends on the retirement date."""
-    person = replace(scenario.person, retirement_date=day)
-    pension, _ = _pension(plan, person, horizon(plan)[0], years)
-    return replace(scenario, person=person, pension=pension)
+def wealth_targets(plan: dict) -> WealthTarget | dict | None:
+    """The targets as ``run_ledger_branches`` takes them: one person's, or a couple's by member number; or ``None``."""
+    if not is_couple(plan):
+        return wealth_target(plan)
+    return {i: target for i, holder in enumerate(holders(plan)) if (target := wealth_target(plan, holder)) is not None} or None
 
 
-def opening_year(plan: dict, start: date, rules) -> OpeningYear | None:
-    """The plan's year-to-date amounts as the ledger's opening position; None for a 1 July start with nothing entered."""
-    ytd = plan["year_to_date"]
+def retiring_on(plan: dict, scenario: LedgerScenario, years: dict, day: date | dict) -> LedgerScenario:
+    """``build_inputs``' scenario with a retirement date moved to ``day``: that person's pension start follows the date
+    their super becomes accessible, which depends on the retirement date. For a couple ``day`` holds the dates found
+    so far, by member number."""
+    start = horizon(plan)[0]
+    for who, when in (day if isinstance(day, dict) else {0: day}).items():
+        held = scenario if who == 0 else scenario.partner
+        person = replace(held.person, retirement_date=when)
+        pension, _ = _pension(holders(plan)[who], person, start, years)
+        held = replace(held, person=person, pension=pension)
+        scenario = held if who == 0 else replace(scenario, partner=held)
+    return scenario
+
+
+def opening_year(holder: dict, start: date, rules, *, couple: bool = False) -> OpeningYear | None:
+    """A person's year-to-date amounts as the ledger's opening position; None for a 1 July start with nothing entered."""
+    ytd = holder["year_to_date"]
     if (start.month, start.day) == (7, 1) and not any(ytd[name] for name in YEAR_TO_DATE):
         return None
-    rate = rules["age_pension_rate"]
-    taxable_share = (rate["basic"] + rate["supplement_taxable"]) / maximum_rate(rules)
+    rate = rules["couple_age_pension_rate" if couple else "age_pension_rate"]
+    taxable_share = (rate["basic"] + rate["supplement_taxable"]) / maximum_rate(rules, couple=couple)
     year_start = rules.start.year
     tax_due = ()
     if ytd["prior_year_tax"]:
@@ -777,9 +1067,9 @@ def retirement_schedule(plan: dict) -> float:
     return {"same": spending["annual"], "amount": spending["retirement_annual"], "percent": 1.0}[spending["retirement"]]
 
 
-def sacrifice_per_year(plan: dict) -> float:
-    """Salary sacrificed to super each year: the dollar amount plus the percentage of salary."""
-    employment = plan["employment"]
+def sacrifice_per_year(holder: dict) -> float:
+    """Salary one person sacrifices to super each year: the dollar amount plus the percentage of salary."""
+    employment = holder["employment"]
     return employment["salary_sacrifice_per_year"] + employment.get("salary_sacrifice_percent", 0.0) * employment["annual_salary"]
 
 

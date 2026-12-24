@@ -18,7 +18,8 @@ RULES = load_ruleset("2026-27")
 def test_rule_set_provenance_and_assumptions_are_explicit():
     assert RULES.start == date(2026, 7, 1) and RULES.end == date(2027, 6, 30)
     assert {p.name for p in RULES.assumptions()} == {"medicare_low_income_lower", "medicare_low_income_upper",
-                                                     "medicare_sapto_lower", "medicare_sapto_upper", "sapto"}
+                                                     "medicare_sapto_lower", "medicare_sapto_upper", "sapto",
+                                                     "medicare_family_threshold"}
     assert all(p.source in RULES.sources for p in RULES.parameters.values())
     assert len(RULES.manifest()["sha256"]) == 64
     assert financial_year_of("2026-06-30") == "2025-26" and financial_year_of("2026-07-01") == "2026-27"
@@ -200,10 +201,14 @@ def test_every_rule_parameter_and_assumption_is_documented_in_the_register():
     for parameter in RULES.assumptions():
         row = next(line for line in register.splitlines() if f"`{parameter.name}`" in line)
         assert "Assumption" in row
-    assert all(s["url"].startswith(("https://www.ato.gov.au/", "https://www.legislation.gov.au/", "https://www.servicesaustralia.gov.au/",
-                                    "https://operational.servicesaustralia.gov.au/", "https://guides.dss.gov.au/",
-                                    "https://clik.dva.gov.au/"))
-               for s in RULES.sources.values())
+    official = ("https://www.ato.gov.au/", "https://www.legislation.gov.au/", "https://www.servicesaustralia.gov.au/",
+                "https://operational.servicesaustralia.gov.au/", "https://guides.dss.gov.au/", "https://clik.dva.gov.au/")
+    secondary = {name for name, source in RULES.sources.items() if source.get("secondary")}
+    assert all(source["url"].startswith(official) != (name in secondary) for name, source in RULES.sources.items())
+    # Only the couple Age Pension amounts rest on a page that republishes official figures, and the register says so.
+    resting = {parameter.name for parameter in RULES.parameters.values() if parameter.source in secondary}
+    assert resting == {"couple_age_pension_rate", "couple_age_pension_limits"}
+    assert all("(secondary)" in line for line in register.splitlines() if line.startswith(tuple(f"| `{name}`" for name in resting)))
 
 
 def test_age_pension_assets_and_income_tests_match_published_figures():

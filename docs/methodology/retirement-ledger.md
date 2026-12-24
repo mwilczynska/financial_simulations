@@ -1,10 +1,12 @@
-# Single-person retirement ledger (Stage 2A)
+# Retirement ledger (Stage 2A)
 
 Date: 2026-10-28. Status: implemented and tested against hand calculations,
 the stand-alone rule functions and a daily reconciliation identity. It runs
 across income years with [projected rule sets](../rules/au-projection.md)
 ([ADR 0015](../decisions/0015-projected-rules-and-cgt-reform.md)).
-Decision: [ADR 0014](../decisions/0014-single-person-ledger-conventions.md).
+Decision: [ADR 0014](../decisions/0014-single-person-ledger-conventions.md). It follows one person, as described
+here, or a couple: [couples](couples.md) says what differs
+([ADR 0070](../decisions/0070-a-couple-in-one-ledger.md)).
 Rules: [Australian rules](australian-rules.md) and the
 [2026-27 register](../rules/au-2026-27.md). Evidence:
 [Stage 2A validation](../validation/stage-2a.md).
@@ -13,7 +15,7 @@ Rules: [Australian rules](australian-rules.md) and the
 
 `run_ledger(path, scenario, rules_by_year)` in
 [ledger.py](../../src/financial_simulations/retirement/ledger.py) follows one
-Australian resident individual day by day. It tracks:
+Australian resident individual day by day, or two who share a household. It tracks:
 
 - outside cash and outside investments held in CGT parcels;
 - a taxed super accumulation account and an account-based pension, held as
@@ -25,6 +27,11 @@ The market input is a `MarketPath` in AUD. Companion data are USD, and AUD
 conversion has been deferred, so a USD path is rejected. Every day the run
 touches must fall in a supplied rule year, or the run stops with
 `UnsupportedRule`.
+
+**A couple.** `scenario.partner` holds the second person and everything in their name, and `scenario.joint` a joint
+portfolio. The ledger runs every step below over a list of people (`_Member`: super, pension, contributions, tax year)
+and a list of outside portfolios (`_Portfolio`: mix, parcels). A single person is a list of one of each, so the steps are
+the same code. Cash, loans, property and spending are the household's.
 
 ## State and the daily event order
 
@@ -255,6 +262,9 @@ and a test compares its whole output with the normal run.
 
 **Rows.** The daily frame is built from one list per column, filled by position, in place of a named row per day.
 
+**A couple's days.** Both people's paydays, contribution arrivals and pension dates are marked. With the \$500 smallest
+purchase, interest on cash alone rarely makes a day busy.
+
 **Shared days before retirement.** `run_ledger_branches(path, scenarios, rules_by_year)` takes scenarios that
 differ only in their spending rule. A spending rule is first used on the retirement date, so the first scenario
 runs in full and the ledger's whole state at the start of that date is kept; every other scenario continues from a
@@ -313,6 +323,7 @@ is meant to leave results as they are.
 | Parcel selection | Within each asset, lowest taxable gain per dollar of proceeds first, for every outside sale (spending, tax and rebalancing) | Specific identification is allowed where records show which units were sold (ATO); the greedy per-sale order is an engineering choice. [ADR 0031](../decisions/0031-sell-lowest-taxable-gain-parcels-first.md) |
 | Interest on cash | `cash_interest` (ledger default 0; planner default 3% a year, an assumption), credited daily, taxable | [ADR 0021](../decisions/0021-cash-interest-and-withdrawal-rates.md); no bank interest calendar, deposit rate curve or term deposits |
 | Outside contributions | Surplus sweep (ledger default) or a fixed per-payday amount, optionally indexed each 1 July; from the retirement date all cash above the buffer is reinvested | User requirements, [ADR 0020](../decisions/0020-outside-contributions-stop-at-retirement.md) and [ADR 0030](../decisions/0030-reinvest-surplus-cash-in-retirement.md) |
+| Smallest purchase | Spare cash is invested once it exceeds `minimum_investment`: 0 for one person, $500 for a couple (planner) | Engineering choice ([ADR 0070](../decisions/0070-a-couple-in-one-ledger.md)): without it the interest on cash buys a few cents most days, and every purchase is a parcel to rank |
 | Default weights | Opening holdings' proportions; error if none | Prevents silently investing in an arbitrary asset |
 | Opening TSB at the prior 30 June | Opening super value unless supplied | Input; supply the true value for cap tests |
 
@@ -331,6 +342,10 @@ is meant to leave results as they are.
 - `outstanding`: tax liabilities, unpaid tax debts, pending contributions,
   unpaid scheduled spending, losses carried forward and unused caps at the
   horizon.
+
+For a couple, `daily` also has each person's part of nine flows and three balances (`salary_partner`,
+`outside_investments_joint`), `events` an `owner`, `partner_annual` the second person's yearly records, and the result
+both retirement dates and `couple_retired`, the day the household retires.
 
 `write_ledger_report` writes `daily.csv`, `events.csv`, `annual.json` (with
 the rule-set hash and assumptions) and `ledger.png` directly from Python.
@@ -412,8 +427,8 @@ run, and ranking them one at a time took 60% to 75% of such a ledger's time.
 - **Income split.** The income split is an assumption, not a fund's actual tax
   statement. Foreign income and credits, AMIT cost-base adjustments and
   capital-gain distributions are not modelled.
-- **People and policies.** One person only; the single Age Pension
-  ([age-pension.md](age-pension.md)).
+- **People and policies.** One person, or a couple who live together with no dependants and both live to the end
+  ([couples.md](couples.md)).
 - **Super realised gains.** A fund's realised gains depend on its trading,
   which is not published. The ledger uses one assumed annual realisation
   share (plan default 20%) on an aggregate cost base. The opening balance is
@@ -431,3 +446,4 @@ an unassessed final period (ADR 0035); opening year-to-date position required fo
 bring-forward counted once per dollar and the age-75 acceptance deadline (ADR 0037); gross wages and the Work Bonus
 starting credit, and order-independent distributions (ADR 0038). 2026-11-13, home loan, with total wealth net
 of it (ADR 0052); investment property, with spending rules on spendable wealth (ADR 0054); home value, rent paid and moving in (ADR 0055).
+2026-12-24, couples (ADR 0070), and sales with less overhead (ADR 0073).

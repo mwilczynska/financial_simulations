@@ -1,5 +1,7 @@
-# Invented example plan; replace all personal amounts and dates before relying on it.
-schema_version = 4
+# Invented example plan; replace all personal amounts and dates before relying on it. It is for one person. A couple's
+# plan adds [partner.person], [partner.employment], [partner.outside], [partner.super] and [partner.pension] with the same
+# fields, and [joint]: press "A couple" in the app, or see docs/methodology/couples.md.
+schema_version = 5
 assets = ["USLCAP3x", "ITT3x", "GOLDPM2x", "COMM", "GLSTOCK"]
 
 [plan]

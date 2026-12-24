@@ -12,13 +12,14 @@ from financial_simulations.reporting.ledger import write_ledger_report
 from financial_simulations.reporting.plan import (write_comparison_plots, write_outcome_plot,
                                                   write_path_markets_plot, write_portfolio_comparison,
                                                   write_portfolio_plots, write_retirement_age_plot,
-                                                  write_retirement_plots)
+                                                  write_retirement_plots, write_stages_plot)
 from financial_simulations.retirement.path_markets import path_markets
 from financial_simulations.retirement.analysis import QUANTILES, analyse_portfolios, target_observations
 from financial_simulations.retirement.ledger import LedgerResult
-from financial_simulations.retirement.paths import SERIES, plan_ledger, run_ledgers, worker_count
-from financial_simulations.retirement.plan import (build_inputs, normalize_plan, plan_to_toml, portfolio_label,
-                                                   portfolio_names, portfolio_plan, slug, strategy_plan)
+from financial_simulations.retirement.paths import plan_ledger, run_ledgers, series_of, worker_count
+from financial_simulations.retirement.flows import path_retirement
+from financial_simulations.retirement.plan import (accounts, build_inputs, is_couple, normalize_plan, plan_to_toml,
+                                                   portfolio_label, portfolio_names, portfolio_plan, slug, strategy_plan)
 from financial_simulations.runner import code_manifest
 from financial_simulations.rules.au.parameters import UnsupportedRule
 
@@ -58,6 +59,8 @@ class PlanRun:
     # With several compared portfolios (ADR 0064): each portfolio's first-strategy PlanRun by name, the plan's own
     # first. Every path's market draw is the same for all of them. ``None`` for a plan with one portfolio.
     variants: dict | None = None
+    # A couple's stages on every calculated path (``couples.stage_rows``, ADR 0072); None for one person.
+    stages: pd.DataFrame | None = None
 
     @property
     def rule(self) -> str:
@@ -72,7 +75,7 @@ class PlanRun:
 # files sit in the plan folder (ADR 0045).
 STRATEGY_FILES = ("daily.csv", "events.csv", "annual.json", "ledger.png", "retirement_paths.csv", "retirement_bands.csv",
                   "retirement_annual.csv", "retirement_range.png", "retirement_flows.png", "retirement_outcomes.png",
-                  "retirement_markets.png", "retirement_age.png")
+                  "retirement_markets.png", "retirement_age.png", "retirement_stages.csv", "retirement_stages.png")
 COMPARISON_FILES = ("comparison_summary.csv", "comparison_wealth.png", "comparison_spending.png")
 # One portfolio's own tables and plots. With several portfolios the plan's own keeps the plan folder and each other
 # portfolio gets portfolios/<name>/, laid out the same way (ADR 0064).
@@ -105,8 +108,8 @@ def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, 
     median = float(complete["Ending wealth"].median())
     representative = int(complete.iloc[(complete["Ending wealth"] - median).abs().argmin()]["Path"])
     result = ledger_for_path(run_for, market, portfolios, representative)
-    months = result.daily["total"].resample("ME").last().index
-    account_bands = pd.concat([_bands(months, [s[1][name] for s in calculated], name) for name, _ in SERIES], ignore_index=True)
+    months, series = result.daily["total"].resample("ME").last().index, series_of(run_for)
+    account_bands = pd.concat([_bands(months, [s[1][name] for s in calculated], name) for name, _ in series], ignore_index=True)
     retirement_bands = account_bands.loc[account_bands["Series"] == "Total wealth"].drop(columns="Series").reset_index(drop=True)
     retirement_annual = pd.DataFrame([row for s in calculated for row in s[2]])
     # Every calculated path's month-end total wealth, for the all-paths chart.
@@ -116,7 +119,8 @@ def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, 
                                  "Total wealth": np.concatenate([s[1]["Total wealth"] for s in calculated])})
     path_series = pd.DataFrame({"Date": np.tile(months, len(calculated)),
                                 "Path": np.repeat([s[0]["Path"] for s in calculated], len(months)),
-                                **{name: np.concatenate([s[1][name] for s in calculated]) for name, _ in SERIES}})
+                                **{name: np.concatenate([s[1][name] for s in calculated]) for name, _ in series}})
+    stages = pd.DataFrame([row for s in calculated for row in s[3]]) if is_couple(run_for) else None
     notes = list(notes)
     unsupported = len(outcome_frame) - len(complete)
     if unsupported:
@@ -128,7 +132,7 @@ def _strategy_run(run_for, summaries, notes, folder, rules, market, portfolios, 
                      "noticeably between seeds below about 100 paths.")
     return PlanRun(run_for, result, notes, folder, rules, market, portfolios, outcome_frame, retirement_bands,
                    representative, account_bands, retirement_annual, wealth_paths, path_series, strategies,
-                   variants=variants)
+                   variants=variants, stages=stages)
 
 
 def _clear_strategy_files(folder: Path) -> None:
@@ -145,14 +149,18 @@ def _write_strategy(run: PlanRun, folder: Path, manifest: dict) -> None:
                         {**manifest, "spending_strategy": run.rule, "representative_path": run.representative_path,
                          "notes": run.notes})
     for name, frame in (("retirement_paths", run.retirement_paths), ("retirement_bands", run.account_bands),
-                        ("retirement_annual", run.retirement_annual)):
-        frame.to_csv(folder / f"{name}.csv", index=False, lineterminator="\n")
+                        ("retirement_annual", run.retirement_annual), ("retirement_stages", run.stages)):
+        if frame is not None:
+            frame.to_csv(folder / f"{name}.csv", index=False, lineterminator="\n")
     write_retirement_plots(folder, run.plan, run.retirement_paths, run.retirement_bands, run.result)
     write_outcome_plot(folder, run.plan, run.retirement_paths, run.retirement_annual)
     if not write_retirement_age_plot(folder, run.plan, run.retirement_paths):
         (folder / "retirement_age.png").unlink(missing_ok=True)  # left by an earlier run with a wealth target
+    if not write_stages_plot(folder, run.plan, run.retirement_paths, run.stages):
+        for name in ("retirement_stages.csv", "retirement_stages.png"):  # left by an earlier run for a couple
+            (folder / name).unlink(missing_ok=True)
     write_path_markets_plot(folder, run.plan, *path_markets(run.plan, run.market, run.portfolios, run.representative_path),
-                            run.representative_path, run.result.retirement_date)
+                            run.representative_path, path_retirement(run.plan, run.result))
 
 
 def _clear_portfolio_folder(folder: Path) -> None:
@@ -281,6 +289,7 @@ def run_plan(plan: dict, output_root: str | Path | None = DEFAULT_ROOT, *, marke
             own_folder = strategies[plan["spending"]["compare"][0]].folder
             index[name] = {"folder": own_folder.relative_to(folder).as_posix(),
                            "outside": own["outside"]["weights"], "super": own["super"]["weights"],
+                           **({"accounts": accounts(own)} if is_couple(own) else {}),
                            "spending_strategies": _write_portfolio(
                                own_folder, own, portfolios, strategies,
                                {**manifest, "notes": notes, **({"portfolio": name} if several else {})})}

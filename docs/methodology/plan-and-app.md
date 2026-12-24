@@ -1,6 +1,6 @@
 # Ticker portfolios and the retirement planner
 
-Date: 2026-10-28. Status: schema version 3 (reads 2), local ticker adapter, daily
+Date: 2026-10-28. Status: schema version 5 (reads 2 to 5), local ticker adapter, daily
 portfolio simulations and interactive results implemented. Decision:
 [ADR 0017](../decisions/0017-ticker-portfolios-and-interactive-results.md),
 which updates the market and input conventions of
@@ -9,7 +9,8 @@ which updates the market and input conventions of
 ## Purpose and user requirements
 
 A plan describes one Australian tax resident's outside-super and inside-super
-portfolios, employment, spending and super access. The user asked to select
+portfolios, employment, spending and super access, or a couple's
+([couples](couples.md)). The user asked to select
 the tickers used by the companion investment tracker, including custom
 histories reaching back to 1970; derive return and income information from
 processed data; enter one portfolio allocation for each account; inspect
@@ -19,8 +20,8 @@ browser app, command line and TOML/JSON file share one validated plan.
 
 ## Inputs and provenance
 
-`assets` is a list of ticker codes available to **both** portfolios. It is a
-universe selection, not a third account. The supported local catalogue is:
+`assets` is a list of ticker codes available to **every** portfolio of the plan. It is a
+universe selection, not another account. The supported local catalogue is:
 
 | Source | Tickers | Return field |
 | --- | --- | --- |
@@ -86,8 +87,9 @@ total-return histories are not charged again. See the
 
 ## Plan schema and accounting
 
-Schema version 4 uses the fields below. Version 2 files, which name one `rule`, still load (ADR 0043), as do
-version 3 files, which have no `market.currency` and load as `USD` (ADR 0061).
+Schema version 5 uses the fields below. Version 2 files, which name one `rule`, still load (ADR 0043), as do
+version 3 files, which have no `market.currency` and load as `USD` (ADR 0061), and version 4 files, which are for one
+person (ADR 0070).
 
 | Section | Relevant fields |
 | --- | --- |
@@ -103,6 +105,12 @@ version 3 files, which have no `market.currency` and load as `USD` (ADR 0061).
 | `[home]` | `value` (0 = not modelled), `running_costs` (0.01 of value a year), `growth` (0.04); needs `person.homeowner` ([home loan](home-loan.md), ADR 0055). A renter's `person.weekly_rent` is paid before spending |
 | `[investment_property]` | `value` (0 = none), `weekly_rent`, `loan`; with defaults `growth` (0.04), `interest_rate` (0.06), `years` (25), `interest_only_years` (0), `running_costs` (0.015 of value a year), `losses_offset_salary` (false), `move_in_date` (optional; ADR 0055) ([investment property](investment-property.md), ADR 0054) |
 | `[market]` | Portfolio path count, retirement path count, seed, mean block length, `currency` (`AUD` or `USD`) |
+| `[partner]` | `included`; then `[partner.person]`, `[partner.employment]`, `[partner.outside]`, `[partner.super]`, `[partner.pension]` and `[partner.year_to_date]`, with the fields the first person's sections have ([couples](couples.md), ADR 0070). `person.name` names each person. `included = false` keeps the details and runs a single plan |
+| `[joint]` | A couple's joint outside portfolio: `investment_balance`, `opening_cost_base`, `opening_acquired`, `weights`, `rebalance`, `contribution_per_year`, `saving_share` |
+| `[spending]`, `[investment_property]`, for a couple | `one_retired` (`same` or `amount`) and `one_retired_annual`; `owned_share`, the first person's share |
+
+A partner's or joint portfolio with no `weights`, or with `rebalance = "same"`, takes the first person's. A plan file for one
+person has none of the couple's fields.
 
 **Retiring at a wealth target** ([ADR 0063](../decisions/0063-retire-at-a-wealth-target.md)). `[person]` has
 `retire_at_wealth` (today's dollars; 0, the default, retires at `retirement_age` on every path),
@@ -431,7 +439,7 @@ is ticked, and off by default. A save writes
 - the market's daily history returns and ticker statistics, and every market path's sampled history rows
   (`portfolio_draws.npz`: the first row and the steps between rows, compressed);
 - the portfolio results, and each strategy's path outcomes, yearly rows, account bands and month-end balances by
-  path, as Parquet;
+  path, and a couple's stages, as Parquet;
 - each strategy's median-path ledger in full;
 - for a run that compared portfolios, the same portfolio and strategy files for each other portfolio, in
   `portfolios/<name>/` (ADR 0064); `run.json` lists them under `variants`;
@@ -507,8 +515,8 @@ appearing or going does not move the inputs after it.
 
 | Page | Contents |
 | --- | --- |
-| Plan | The inputs, in tabs You, Investments, Retirement and Assumptions |
-| Outcomes | The outcome tiers and headline figures, then tabs *Wealth*, *Risk over time*, *Spending*, *Age Pension*, *Money in and out* and *Tables* (old section 4) |
+| Plan | The inputs, in tabs You, Investments, Retirement and Assumptions; for a couple You both, Home, Investments, Retirement and Assumptions |
+| Outcomes | The outcome tiers and headline figures, then tabs *Wealth*, *Risk over time*, *Spending*, *Age Pension*, *Money in and out* and *Tables* (old section 4). A couple also has the stages of their plan under the headline and a tab *Each of you* ([couples](couples.md#results), ADR 0072) |
 | Paths | Opens on all paths as a group, with the median-ending path next (ADR 0067). One path's daily ledger, in tabs *Markets, wealth and money*, *Transfers between accounts*, *Year by year* and *Event log*; or a group of paths, in tabs *Markets, wealth and money* and *Year by year* (old section 5) |
 | Compare | The compared strategies' or portfolios' statistics, wealth over time and yearly flows; shown when several strategies or portfolios ran |
 | Markets | The portfolios, their history and the simulated futures (old sections 1 to 3) |
@@ -692,7 +700,7 @@ and $61,602.
 
 **Limitations.** The tiers cover only the simulated years: a horizon that ends before age 67 has no Age Pension
 tiers. A path with one full-rate year that later recovers stays in the full Age Pension tier. The full-rate test
-inherits the Age Pension model's scope (single person, no Rent Assistance). With few paths a tier can rest on a
+inherits the Age Pension model's scope (no Rent Assistance). With few paths a tier can rest on a
 handful of market sequences.
 
 **Validation.** `tests/test_outcomes.py` (tiers, the 95% boundary, yearly states, groups, the full rate).
@@ -1023,7 +1031,8 @@ Workers now start with `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS` and
 10.9 GB before. Only one app instance should run at a time, because each
 keeps its own worker pool.
 
-**Worker count and priority** ([ADR 0042](../decisions/0042-faster-ledger-summaries-and-worker-priority.md)).
+**Worker count and priority** ([ADR 0042](../decisions/0042-faster-ledger-summaries-and-worker-priority.md),
+[ADR 0073](../decisions/0073-choose-workers-by-load-and-cheaper-sales.md)).
 `worker_count` in `retirement/paths.py` chooses the number of ledger
 processes:
 
@@ -1031,12 +1040,19 @@ processes:
   not stored in the plan), or `FINANCIAL_SIMULATIONS_WORKERS`, sets it
   directly, never above the number of paths;
 - otherwise one process for four paths or fewer; else the smaller of half
-  the paths and the hardware threads less `CPU_HEADROOM` (4), so 28 on a
-  32-thread machine;
+  the paths and half (`SHARE_OF_FREE`) of the hardware threads that other
+  programs leave free. `processor_load` measures their use over a quarter of
+  a second just before the run, so a 32-thread machine uses 16 workers when
+  nothing else is running and 10 when other programs use 37% of it;
 - the automatic count is then reduced so the workers, at `WORKER_MEMORY`
   (200 MB) each, leave `MEMORY_RESERVE` (4 GB) of physical memory available.
   A worker running 50-year ledgers peaked at a 142 MB working set (123 MB
   committed) on 2 November 2026. A reduced count is reported as a run note.
+
+`spread` keeps at most that many jobs running and hands out the next as each
+finishes, so a run that is abandoned stops within a job or two. The pool of
+processes is kept between runs and replaced only when a run needs a larger
+one.
 
 Every worker lowers itself to below-normal priority when it starts
 (`SetPriorityClass` on Windows, `os.nice(10)` elsewhere). The operating
@@ -1119,4 +1135,5 @@ Revision history: 2026-10-28 version 1 plan and browser app under ADR 0016;
 2026-10-28 version 2 ticker portfolios and portfolio-first interactive
 results under ADR 0017. 2026-11-02, future calendar at the history's observation density and the
 requested end as the ledger's accounting end (ADR 0034). 2026-11-13, the Method page as a technical summary
-(ADR 0058).
+(ADR 0058). 2026-12-24, schema version 5 with a partner and a joint portfolio (ADR 0070), a couple's results
+(ADR 0072) and workers chosen by the computer's load (ADR 0073).

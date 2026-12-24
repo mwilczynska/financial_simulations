@@ -4,20 +4,23 @@ Kept apart from ``run_plan`` so that worker processes import only the ledger,
 plan and rule code, not the plotting and reporting libraries.
 """
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 import ctypes
 from datetime import date
+from itertools import islice
 import os
 import sys
+import time
 
 import numpy as np
 import pandas as pd
 
+from financial_simulations.retirement.couples import PEOPLE, person_outcome, stage_rows
 from financial_simulations.retirement.flows import account_flows, year_spans, yearly_flows
 from financial_simulations.retirement.ledger import LedgerResult, run_ledger_branches
-from financial_simulations.retirement.plan import build_inputs, retiring_on, wealth_target
+from financial_simulations.retirement.plan import build_inputs, is_couple, retiring_on, wealth_targets
 from financial_simulations.retirement.real import flow_deflator, real_daily, real_events, stock_deflator, year_deflator
 from financial_simulations.rules.au.parameters import UnsupportedRule
 from financial_simulations.rules.au.superannuation import exact_age
@@ -35,9 +38,23 @@ SERIES = (("Total wealth", ("total",)),
           ("Investment loan owed", ("property_loan",)),
           ("Home value", ("home_value",)),
           ("Home you moved into", ("home_in_wealth",)))
+# A couple's month-end balances are also kept by owner (``couples.own`` names the columns).
+COUPLE_SERIES = (("Cash", ("cash",)),
+                 ("Outside investments: you", ("outside_investments_you",)),
+                 ("Outside investments: partner", ("outside_investments_partner",)),
+                 ("Outside investments: joint", ("outside_investments_joint",)),
+                 ("Super: you", ("accumulation_you", "pension_you")),
+                 ("Super: partner", ("accumulation_partner", "pension_partner")),
+                 ("Pension account: you", ("pension_you",)),
+                 ("Pension account: partner", ("pension_partner",)))
 # Series shown only when some path has something in them. The home's value is in no wealth total.
 OPTIONAL_SERIES = ("Spendable wealth", "Mortgage owed", "Investment property", "Investment loan owed", "Home value",
-                   "Home you moved into")
+                   "Home you moved into", *(name for name, _ in COUPLE_SERIES))
+
+
+def series_of(plan: dict) -> tuple:
+    """The month-end series a plan's paths are summarised by: ``(name, daily columns)``."""
+    return (*SERIES, *COUPLE_SERIES) if is_couple(plan) else SERIES
 
 
 def largest_fall(daily) -> float:
@@ -57,18 +74,21 @@ def largest_fall(daily) -> float:
     return float(min(falls.min(), 0.0)) if len(falls) else 0.0
 
 
-def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
+def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: dict | None = None):
     """One path's outcome row, month-end account series and financial-year withdrawal rows.
 
-    Every amount is in today's dollars (``real.py``); only ``Ending wealth, nominal`` is not.
+    Every amount is in today's dollars (``real.py``); only ``Ending wealth, nominal`` is not. For a couple, whose
+    ``plan`` must be given, ``retire`` is the household's date, the outcome also holds each person's own figures, and
+    a fourth value holds the path's stages (``couples.stage_rows``).
     """
+    couple = result.partner_annual is not None
     nominal, annual = result.daily, result.annual
     daily = real_daily(nominal, cpi)
     first, last = daily.index[0].date(), daily.index[-1].date()
     dates = daily.index.date  # built once: each call converts the whole index
     step = lambda fy_ending: year_deflator(fy_ending, first, cpi)
     outside = daily["cash"] + daily["outside_investments"]
-    totals = {name: daily[list(columns)].sum(axis=1) for name, columns in SERIES}
+    totals = {name: daily[list(columns)].sum(axis=1) for name, columns in ((*SERIES, *COUPLE_SERIES) if couple else SERIES)}
     # Each month's last day. The frame has a row for every calendar day, so this is the month-end resample.
     months = daily.index.year * 12 + daily.index.month
     month_ends = np.flatnonzero(np.r_[months[1:] != months[:-1], True])
@@ -139,8 +159,9 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
                     + (owed["unassessed_year"] or {}).get("estimated_tax", 0.0))
     end_row = nominal.iloc[-1]
     # Money that could settle it: outside wealth, the pension and accumulation if accessible at the end.
-    available = (end_row["cash"] + end_row["outside_investments"] + end_row["pension"]
-                 + (end_row["accumulation"] if bool(end_row["super_accessible"]) else 0.0))
+    reachable = (sum(end_row[f"accumulation_{who}"] for who in PEOPLE if bool(end_row[f"super_accessible_{who}"])) if couple
+                 else end_row["accumulation"] if bool(end_row["super_accessible"]) else 0.0)
+    available = end_row["cash"] + end_row["outside_investments"] + end_row["pension"] + reachable
     settles = owed_nominal <= available + 1.0
     end_price = float(stock_deflator([nominal.index[-1]], nominal.index[0], cpi)[0])
     pension_start = daily.index[daily["pension"] > 0]
@@ -167,7 +188,8 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
                "Outside money runs out": str(depleted[0].date()) if len(depleted) else "",
                "Unpaid tax": float(unpaid),
                "Personal tax assessed": float(sum((a["assessment"].net_tax + a["assessment"].division_293_tax)
-                                                  / step(int(a["financial_year"][:4]) + 1) for a in annual)),
+                                                  / step(int(a["financial_year"][:4]) + 1)
+                                                  for a in (*annual, *(result.partner_annual or ())))),
                "Fund tax": float(daily["fund_tax"].sum()),
                "Division 296 tax": float(daily["division_296"].sum()),
                "Mortgage interest": float(daily["mortgage_interest"].sum()),
@@ -197,6 +219,9 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float):
                "Highest withdrawal rate": max(retired_rates) if retired_rates else np.nan,
                "Median withdrawal rate": float(np.median(retired_rates)) if retired_rates else np.nan,
                **spending}
+    if couple:
+        outcome.update(person_outcome(result, plan, daily, step))
+        return outcome, monthly, rows, stage_rows(path, plan, result, daily)
     return outcome, monthly, rows
 
 
@@ -247,8 +272,9 @@ def strategy_ledgers(plans, market, returns) -> list:
     """
     built = [build_inputs(plan, market=market, returns=returns) for plan in plans]
     scenarios, years = [scenario for _, scenario, _, _ in built], built[0][2]
-    # With a wealth target (ADR 0063) the retirement date is found on this draw, and every strategy retires on it.
-    target = wealth_target(plans[0])
+    # With a wealth target (ADR 0063) the retirement date is found on this draw, and every strategy retires on it. A
+    # couple may have a target each (ADR 0070).
+    target = wealth_targets(plans[0])
     retiring = None if target is None else (
         lambda day: [retiring_on(plan, scenario, years, day) for plan, scenario in zip(plans, scenarios)])
     results = run_ledger_branches(built[0][0], scenarios, years, target=target, retiring=retiring)
@@ -263,14 +289,18 @@ def plan_ledger(plan, market, returns) -> LedgerResult:
     return result
 
 
-def retirement_columns(result: LedgerResult, born, retire: date) -> dict:
+def retirement_columns(result: LedgerResult, plan: dict, retire: date) -> dict:
     """A path's retirement date and the age it falls at, for its outcome row.
 
     ``retire`` is the plan's date (never before the first day). A result carries its scenario's date; a wealth
-    target can bring it forward on some paths (ADR 0063).
+    target can bring it forward on some paths (ADR 0063). For a couple it is the household's date, without an age:
+    each person's own date and age are separate columns (``couples.person_outcome``).
     """
-    when = retire if result.retirement_date is None else max(result.daily.index[0].date(), result.retirement_date)
-    return {"Retirement date": when.isoformat(), "Retirement age": exact_age(born, when)}
+    found = result.household_retired
+    when = retire if found is None else max(result.daily.index[0].date(), found)
+    if is_couple(plan):
+        return {"Retirement date": when.isoformat()}
+    return {"Retirement date": when.isoformat(), "Retirement age": exact_age(plan["person"]["date_of_birth"], when)}
 
 
 def _run_chunk(plans, market, indices, paths, retire, cpi):
@@ -280,24 +310,57 @@ def _run_chunk(plans, market, indices, paths, retire, cpi):
     strategies are compared on identical markets. Returns ``(rule, summary)`` pairs. ``retire`` is the plan's
     retirement date; a path whose wealth target was reached earlier is summarised from its own date.
     """
-    out, born = [], plans[0]["person"]["date_of_birth"]
+    out = []
     for path, rows in zip(paths, indices):
         for rule, result in strategy_ledgers(plans, market, market.path.returns[rows]):
             if isinstance(result, UnsupportedRule):
                 out.append((rule, ({"Path": path, "Status": "unsupported", "Reason": str(result)}, None, [])))
             else:
-                when = retirement_columns(result, born, retire)
-                outcome, monthly, rows_ = _summarise(path, result, date.fromisoformat(when["Retirement date"]), cpi)
-                out.append((rule, ({**outcome, **when}, monthly, rows_)))
+                when = retirement_columns(result, plans[0], retire)
+                outcome, *rest = _summarise(path, result, date.fromisoformat(when["Retirement date"]), cpi,
+                                            *([plans[0]] if is_couple(plans[0]) else ()))
+                out.append((rule, ({**outcome, **when}, *rest)))
     return out
 
 
 # Worker processes run below normal priority, so the rest of the computer stays responsive (ADR 0042). The automatic
-# count leaves CPU_HEADROOM hardware threads free and keeps MEMORY_RESERVE of physical memory available.
-CPU_HEADROOM = 4
+# count is SHARE_OF_FREE of the hardware threads that other programs leave free when the run starts (ADR 0073), and keeps
+# MEMORY_RESERVE of physical memory available.
+SHARE_OF_FREE = 0.5
+LOAD_SAMPLE = 0.25  # seconds over which the processor's load is measured
 MEMORY_RESERVE = 4 * 1024 ** 3
 # Measured 2 November 2026: one worker running 50-year ledgers peaked at a 142 MB working set (123 MB committed).
 WORKER_MEMORY = 200 * 1024 ** 2
+
+
+def _processor_times() -> tuple[int, int] | None:
+    """(idle, total) processor time since the system started, over all hardware threads, or ``None`` if not reported."""
+    if sys.platform == "win32":
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return idle.value, kernel.value + user.value  # Windows counts idle time as kernel time
+    try:
+        with open("/proc/stat", encoding="ascii") as file:
+            fields = [int(field) for field in file.readline().split()[1:9]]
+    except (OSError, ValueError):
+        return None
+    return fields[3] + fields[4], sum(fields)  # idle and waiting for a disk
+
+
+def processor_load() -> float:
+    """The share of the processor in use now, from 0 to 1, measured over ``LOAD_SAMPLE`` seconds; 0 if not reported.
+
+    It is taken before a run, while this program's own workers wait, so it is what other programs are using.
+    """
+    first = _processor_times()
+    if first is None:
+        return 0.0
+    time.sleep(LOAD_SAMPLE)
+    second = _processor_times()
+    if second is None or second[1] <= first[1]:
+        return 0.0
+    return min(1.0, max(0.0, 1 - (second[0] - first[0]) / (second[1] - first[1])))
 
 
 def available_memory() -> int | None:
@@ -323,15 +386,17 @@ def worker_count(tasks: int, requested: int | None = None) -> tuple[int, str | N
 
     ``requested`` (the app's *Calculation cores*) or ``FINANCIAL_SIMULATIONS_WORKERS`` sets the count directly;
     it is never more than the number of tasks. Otherwise: one process for four tasks or fewer (starting workers
-    costs more than it saves), else the smaller of half the tasks and the hardware threads less ``CPU_HEADROOM``,
-    reduced if the workers would leave less than ``MEMORY_RESERVE`` of physical memory available.
+    costs more than it saves), else the smaller of half the tasks and ``SHARE_OF_FREE`` of the hardware threads that
+    other programs leave free now, reduced if the workers would leave less than ``MEMORY_RESERVE`` of physical memory
+    available.
     """
     configured = requested or os.environ.get("FINANCIAL_SIMULATIONS_WORKERS")
     if configured:
         return max(1, min(int(configured), tasks)), None
     if tasks <= 4:
         return 1, None
-    workers = max(1, min(tasks // 2, (os.cpu_count() or 2) - CPU_HEADROOM))
+    free = (os.cpu_count() or 2) * (1 - processor_load())
+    workers = max(1, min(tasks // 2, round(free * SHARE_OF_FREE)))
     available = available_memory()
     if available is not None:
         fits = max(1, (available - MEMORY_RESERVE) // WORKER_MEMORY)
@@ -341,9 +406,9 @@ def worker_count(tasks: int, requested: int | None = None) -> tuple[int, str | N
     return workers, None
 
 
-def automatic_workers(tasks: int = 1000) -> int:
-    """The automatic worker count for a large run on this computer, for display."""
-    return worker_count(tasks)[0]
+def most_workers() -> int:
+    """The most workers the automatic count uses on this computer: its count when no other program is busy."""
+    return max(1, round((os.cpu_count() or 2) * SHARE_OF_FREE))
 
 
 def run_ledgers(plans, market, portfolios, cpi, progress=None, workers=None) -> dict:
@@ -364,18 +429,11 @@ def run_ledgers(plans, market, portfolios, cpi, progress=None, workers=None) -> 
             if progress:
                 progress(len(out), total)
     else:
-        pool = _pool(workers)
-        with _without_main_module():  # workers start lazily inside submit
-            futures = [pool.submit(_run_chunk, plans, market, portfolios.indices[chunk], chunk.tolist(),
-                                   portfolios.retirement_start, cpi) for chunk in chunks]
-        try:
-            for future in as_completed(futures):
-                out += future.result()
-                if progress:
-                    progress(len(out), total)
-        except BrokenProcessPool:
-            _POOL.clear()
-            raise
+        jobs = [(plans, market, portfolios.indices[chunk], chunk.tolist(), portfolios.retirement_start, cpi) for chunk in chunks]
+        for part in spread(_run_chunk, jobs, workers):
+            out += part
+            if progress:
+                progress(len(out), total)
     by_rule = {plan["spending"]["rule"]: [] for plan in plans}
     for rule, summary in out:
         by_rule[rule].append(summary)
@@ -385,9 +443,28 @@ def run_ledgers(plans, market, portfolios, cpi, progress=None, workers=None) -> 
 _POOL: dict = {}
 
 
+def spread(task, jobs, workers: int):
+    """Yield ``task(*job)`` for each job as it finishes, with at most ``workers`` of them running at once."""
+    pool, waiting = _pool(workers), iter(jobs)
+    try:
+        with _without_main_module():  # workers start lazily inside submit
+            running = {pool.submit(task, *job) for job in islice(waiting, workers)}
+        while running:
+            done, running = wait(running, return_when=FIRST_COMPLETED)
+            with _without_main_module():
+                running |= {pool.submit(task, *job) for job in islice(waiting, len(done))}
+            for future in done:
+                yield future.result()
+    except BrokenProcessPool:
+        _POOL.clear()
+        raise
+
+
 def _pool(workers: int) -> ProcessPoolExecutor:
-    """A worker pool kept between runs: starting processes costs seconds, so later runs reuse them."""
-    if _POOL.get("workers") != workers:
+    """A pool of at least ``workers`` processes, kept between runs: starting processes costs seconds, so later runs
+    reuse them. The automatic count moves with the computer's load, so a pool larger than this run needs is kept, and
+    ``spread`` leaves the others idle."""
+    if _POOL.get("workers", 0) < workers:
         if "pool" in _POOL:
             _POOL["pool"].shutdown(wait=False, cancel_futures=True)
         _POOL.update(workers=workers, pool=ProcessPoolExecutor(max_workers=workers, initializer=_below_normal_priority))

@@ -7,12 +7,13 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import BOLD_SERIES, portfolio_line_colours
+from financial_simulations.reporting.palette import BOLD_SERIES, portfolio_palette
+from financial_simulations.retirement.couples import PEOPLE, own, owner_names
 from financial_simulations.retirement.flows import account_flows, fold_taxes, household_flows
 from financial_simulations.retirement.outcomes import TIERS, ending_percentiles
 from financial_simulations.retirement.path_markets import COMBINED_PORTFOLIO, PORTFOLIO, group_markets, path_markets, real_growth
 from financial_simulations.retirement.paths import largest_fall
-from financial_simulations.retirement.plan import slug
+from financial_simulations.retirement.plan import called_whose, people_names, slug
 from financial_simulations.retirement.real import real_daily, real_events, year_deflator
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
@@ -82,14 +83,18 @@ def group_view(run, d, members, label):
     a, b, c, e = st.columns(4)
     spendable = "Spendable wealth at retirement" if "Spendable wealth at retirement" in group else "Wealth at retirement"
     a.metric("Spendable wealth at retirement (median)", compact(float(group[spendable].median())),
-             help="Cash, investments and super on the retirement date, less any home loan; it excludes an investment "
+             help=f"Cash, investments and super on {retirement_words(d)}, less any home loan; it excludes an investment "
                   f"property's equity. Median total wealth: {compact(float(group['Wealth at retirement'].median()))}.")
     # The same eight tiles in the same places as a single path's (``path_view``), as medians across the group, then
     # the three shares that only a group has.
     median = lambda column: float(group[column].median()) if column in group else np.nan
-    b.metric("Wealth when super becomes accessible (median)", compact(median("Wealth when super accessible")),
-             help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
-                  "is after the start; the median across the group.")
+    if d.couple:
+        b.metric("Wealth when the first of you retires (median)", compact(median("Wealth at first retirement")),
+                 help="Total wealth on the first retirement date; the median across the group.")
+    else:
+        b.metric("Wealth when super becomes accessible (median)", compact(median("Wealth when super accessible")),
+                 help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
+                      "is after the start; the median across the group.")
     c.metric("Ending wealth (median)", compact(float(group["Ending wealth"].median())))
     e.metric("Average spending per retired year", compact(float(group["Average retired-year spending"].median())),
              help="Each path's spending paid, averaged over its full retired financial years; the group's median path.")
@@ -126,28 +131,51 @@ def group_view(run, d, members, label):
             pensioners = raw.groupby("FY ending")["Age Pension"].agg(lambda x: 100 * float((x > 0).mean()))
             table.insert(4, "Paths on Age Pension", table["FY ending"].map(pensioners).to_numpy())
             table.insert(0, "Year", table["FY ending"].map(charts.period))
-            table.insert(1, "Age at 30 June", [age_on(d.born, date(int(y), 6, 30)) for y in table["FY ending"]])
+            ages = add_ages(table, d, table["FY ending"])
             if "Withdrawal rate" in table:
                 table["Withdrawal rate"] *= 100
             shares = ("Withdrawal rate", "Paths with a shortfall", "Paths on Age Pension")
             st.dataframe(table.drop(columns="FY ending"), width="stretch", hide_index=True, height=fit(table, 22),
                          column_config={"Year": st.column_config.TextColumn("Year (1 July – 30 June)", pinned=True),
-                                        "Age at 30 June": st.column_config.NumberColumn(format="%d"),
+                                        **{c: st.column_config.NumberColumn(format="%d") for c in ages},
                                         **{c: percent_column(c) for c in shares},
                                         **{c: money_column(c) for c in table.columns
-                                           if c not in ("Year", "Age at 30 June", "FY ending", *shares)}})
+                                           if c not in ("Year", *ages, "FY ending", *shares)}})
             st.caption("Medians across the group's paths for each year, today's dollars, each column taken on its own. "
                        "The two share columns count the group's paths with unpaid spending, and paid any Age Pension, "
                        "that year.")
+
+
+def retirement_words(d):
+    """The retirement date in words: a couple's household retires when the second of them does."""
+    return "the day the second of you retires" if d.couple else "the retirement date"
+
+
+def add_ages(table, d, years, position=1):
+    """Insert a column for each person's age at 30 June of ``years``; returns the columns' names."""
+    names = [f"{name}: age at 30 June" for name in people_names(d.run.plan)] if d.couple else ["Age at 30 June"]
+    for i, (name, born) in enumerate(zip(names, d.births)):
+        table.insert(position + i, name, [age_on(born, date(int(year), 6, 30)) for year in years])
+    return names
+
+
+def wealth_view(run, d):
+    """For a couple, whether the wealth panel stacks accounts or people; always accounts for one person."""
+    if not d.couple:
+        return False
+    views = ("By account", "By person")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown("**Wealth**", width="content")
+        return st.segmented_control("Wealth", views, required=True, label_visibility="collapsed",
+                                    key=sticky_choice("wealth_view", views)) == views[1]
 
 
 def story_colours(run, stats):
     """Each market series' kind and colour: the portfolios navy, blue and purple, each ticker its Markets-page colour."""
     kinds = dict(zip(stats["Series"], stats["Kind"]))
     tickers = charts.ticker_colours(run.plan["assets"])
-    count = sum(kind == PORTFOLIO for kind in kinds.values())  # three when a combined portfolio leads
-    portfolio_colours = iter(portfolio_line_colours(count))
-    return kinds, {name: next(portfolio_colours) if kind == PORTFOLIO else tickers[name] for name, kind in kinds.items()}
+    portfolio_colours = portfolio_palette([name for name, kind in kinds.items() if kind == PORTFOLIO])
+    return kinds, {name: portfolio_colours[name] if kind == PORTFOLIO else tickers[name] for name, kind in kinds.items()}
 
 
 @st.fragment
@@ -180,12 +208,23 @@ def group_story(run, d, members, label):
                              "accumulation": middle["Accumulation"], "pension": middle["Pension account"],
                              **{column: middle[name] if name in present else 0.0 for name, column in optional.items()}},
                             index=pd.DatetimeIndex(middle.index, name="Date"))
+    if d.couple:
+        # The same accounts by whose they are. Cash is separate here; the stack by account counts it with the outside
+        # investments, as for one person.
+        by_owner = [name for name in series if name == "Cash" or name.rpartition(": ")[2] in owner_names(run.plan)]
+        parts = series.groupby("Date")[by_owner].median()
+        balances = balances.assign(outside_investments=parts[[own("Outside investments", who) for who in owner_names(run.plan)]].sum(axis=1),
+                                   cash=parts["Cash"], outside_investments_joint=parts[own("Outside investments", "joint")],
+                                   **{f"outside_investments_{who}": parts[own("Outside investments", who)] for who in PEOPLE},
+                                   **{f"pension_{who}": parts[own("Pension account", who)] for who in PEOPLE},
+                                   **{f"accumulation_{who}": parts[own("Super", who)] - parts[own("Pension account", who)]
+                                      for who in PEOPLE})
     balances["total"] = (balances[["cash", "outside_investments", "accumulation", "pension", "property_value",
                                    "home_in_wealth"]].sum(axis=1)
                          - balances["mortgage"] - balances["property_loan"])
     yearly = annual.groupby("FY ending")[flows + ["Net change in wealth", "Added to outside investments"]].mean().reset_index()
     household = yearly.melt("FY ending", value_vars=flows, var_name="Flow", value_name="AUD")
-    household["Flow"] = household["Flow"].str.replace("Flow: ", "", regex=False)
+    household["Flow"] = household["Flow"].str.replace("Flow: ", "", regex=False).map(d.named)
     household["Net change"] = household["FY ending"].map(yearly.set_index("FY ending")["Net change in wealth"])
     additions = yearly[["FY ending", "Added to outside investments"]].rename(columns={"Added to outside investments": "AUD"})
     kinds, colours = story_colours(run, stats)
@@ -195,10 +234,12 @@ def group_story(run, d, members, label):
                     "The same three views as a single path, summarised over the group's paths: median markets, median "
                     "balances and average flows.")
         market_table(stats, "Median across the group")
+        by_person = wealth_view(run, d)
         slot, states = story_controls(list(growth.columns), items)
         with slot:
-            story_chart((id(run), "group", label), states, lambda: charts.path_story(
-                real_growth(growth, cpi), kinds, colours, balances, household, additions, d.marks, states, group=True))
+            story_chart((id(run), "group", label, by_person), states, lambda: charts.path_story(
+                real_growth(growth, cpi), kinds, colours, balances, household, additions, d.marks, states, group=True,
+                by_person=by_person))
         explain(combined_note(run, stats) +
                 "**Markets (top).** For each portfolio and ticker, the median across the group's paths of what $1 "
                 "invested on the first day is worth at each month end, in today's dollars, on a log scale. The table "
@@ -293,6 +334,7 @@ def path_flow_frames(run, result, daily):
 def flow_frames(run, result, daily):
     start, cpi = daily.index[0], run.plan["assumptions"]["cpi_annual"]
     household = fold_taxes(household_flows(daily, inflation=True))
+    household["Flow"] = household["Flow"].map(derived(run).named)
     moves = account_flows(daily, real_events(result.events, start, cpi))
     invested = moves.loc[moves["Flow"] == "Savings invested"] if not moves.empty else moves
     additions = (invested.groupby("FY ending")["AUD"].sum() if not invested.empty else pd.Series(dtype=float, name="AUD"))
@@ -321,7 +363,8 @@ def market_table(stats, heading="On this path"):
     table[shares] *= 100
     for column in weights:  # text, so a portfolio's row is blank rather than "None"
         table[column] = table[column].map(lambda w: "" if pd.isna(w) else f"{w:.0%}")
-    st.dataframe(table, width="stretch", hide_index=True, height=fit(table, 8),
+    # Eight rows before it scrolls, or room for every portfolio when a couple holds several.
+    st.dataframe(table, width="stretch", hide_index=True, height=fit(table, max(8, 5 + (stats["Kind"] == PORTFOLIO).sum())),
                  column_config={"Series": st.column_config.TextColumn(heading, pinned=True),
                                 "CAGR": st.column_config.NumberColumn(
                                     "Growth per year (CAGR)", format="%.1f%%",
@@ -354,11 +397,12 @@ def path_story(run, d, path, result, daily):
                     "Three views of the same years on one date axis: what markets did, what your accounts held, and "
                     "the money that came in and went out.")
         market_table(stats)
+        by_person = wealth_view(run, d)
         slot, states = story_controls(list(growth.columns), items)
         with slot:
-            story_chart((id(run), path), states, lambda: charts.path_story(
+            story_chart((id(run), path, by_person), states, lambda: charts.path_story(
                 real_growth(growth, cpi), kinds, colours, daily, household, additions, path_marks(run, d, result),
-                states))
+                states, by_person=by_person))
         explain(combined_note(run, stats) +
                 "**Markets (top).** Each line is $1 invested on the first day, in today's dollars, on a log scale: a "
                 "steady slope is steady growth, and a crash is the same drop wherever it happens. The thick line is "
@@ -368,7 +412,9 @@ def path_story(run, d, path, result, daily):
                 "closer.\n\n"
                 "**Wealth (middle).** Month-end balances by account, stacked. Outside money funds spending until super "
                 "becomes accessible, then super moves into the pension. Wealth follows the market line above, less what "
-                "you spend and pay in tax.\n\n"
+                "you spend and pay in tax."
+                + (" *By person* stacks the same money by whose it is: each of your investments and super together, joint "
+                   "investments and the shared cash." if d.couple else "") + "\n\n"
                 "**Money in and out (bottom).** One bar per financial year (1 July to 30 June). Above zero: take-home "
                 "salary, super contributions, the Age Pension and investment returns in good years. Below zero: "
                 "spending, tax (income tax, the 15% contributions tax, super fund tax and Division 296 tax together), "
@@ -389,14 +435,22 @@ def path_moves(run, d, path, result, daily, marks):
         return
     with card("pathmoves"):
         chart_title("Money moving into and out of each account", "Transfers only, excluding investment growth.")
+        whose, title = "", ""
+        if d.couple:
+            names = {name: who for who, name in owner_names(run.plan).items()
+                     if moves["Account"].str.endswith(f": {who}").any()}
+            title = st.segmented_control("Whose accounts", list(names), required=True, label_visibility="collapsed",
+                                         key=sticky_choice(result_key(run, "moves_owner"), list(names)))
+            whose = names[title]
         for account in ("Outside investments", "Super (accumulation)", "Account-based pension"):
-            part = moves.loc[moves["Account"] == account].copy()
+            part = moves.loc[moves["Account"] == (own(account, whose) if whose else account)].copy()
             if part.empty:
-                st.caption(f"{account}: no transfers on this path.")
+                if whose != "joint":
+                    st.caption(f"{account}: no transfers on this path.")
                 continue
             part = charts.with_period(part)
             flows = sorted(part["Flow"].unique())
-            name = "path_moves_" + account.split()[0].lower()
+            name = "path_moves_" + account.split()[0].lower() + (f"_{whose}" if whose else "")
             st.markdown(f"**{account}**")
             state = legend_controls(name, flows)
             # A fixed colour domain keeps hidden flows in the legend so they can be shown again.
@@ -419,12 +473,23 @@ def path_moves(run, d, path, result, daily, marks):
 
 def yearly_table(run, d, result, start):
     cpi = run.plan["assumptions"]["cpi_annual"]
-    rows = []
-    for x in result.annual:
+    rows, records, born = [], result.annual, d.born
+    if d.couple:
+        names = people_names(run.plan)
+        name = st.segmented_control("Whose tax and super", names, required=True, label_visibility="collapsed",
+                                    key=sticky_choice(result_key(run, "yearly_person"), names))
+        st.caption(f"Tax, contributions and super are {called_whose(name)} own; "
+                   "spending and shortfall are the household's.")
+        if names.index(name):
+            # The household's columns are kept with the first person's records.
+            records = [{**theirs, **{key: mine[key] for key in ("spending_paid", "shortfall")}}
+                       for mine, theirs in zip(result.annual, result.partner_annual)]
+        born = d.births[names.index(name)]
+    for x in records:
         end_year = int(x["financial_year"][:4]) + 1
         flow = year_deflator(end_year, start, cpi)  # this year's amounts in today's dollars
         balance = (1 + cpi) ** ((pd.Timestamp(date(end_year, 6, 30)) - start).days / 365.25)
-        rows.append({"Year": charts.period(end_year), "Age at 30 June": age_on(d.born, date(end_year, 6, 30)),
+        rows.append({"Year": charts.period(end_year), "Age at 30 June": age_on(born, date(end_year, 6, 30)),
                      "Spending paid": x["spending_paid"] / flow, "Shortfall": x["shortfall"] / flow,
                      "Age Pension": x.get("age_pension", 0.0) / flow,
                      "Taxable income": x["assessment"].taxable_income / flow,
@@ -464,11 +529,15 @@ def path_view(run, d, path, ranks):
     a, b, c, e = st.columns(4)
     a.metric("Spendable wealth at retirement", compact(outcome.get("Spendable wealth at retirement",
                                                                    outcome["Wealth at retirement"])),
-             help="Cash, investments and super on your retirement date, less any home loan; it excludes an investment "
+             help=f"Cash, investments and super on {retirement_words(d)}, less any home loan; it excludes an investment "
                   f"property's equity. Total wealth: {compact(outcome['Wealth at retirement'])}.")
-    b.metric("Wealth when super becomes accessible", compact(outcome.get("Wealth when super accessible", np.nan)),
-             help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
-                  "is after the start.")
+    if d.couple:
+        b.metric("Wealth when the first of you retires", compact(outcome["Wealth at first retirement"]),
+                 help="Total wealth on the first retirement date.")
+    else:
+        b.metric("Wealth when super becomes accessible", compact(outcome.get("Wealth when super accessible", np.nan)),
+                 help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
+                      "is after the start.")
     c.metric(f"Wealth at {daily.index[-1].date():%B %Y}", compact(daily["total"].iloc[-1]),
              help=f"The {ordinal(ranks[path])} percentile of ending wealth among calculated paths.")
     e.metric("Average spending per retired year", compact(outcome["Average retired-year spending"]),
@@ -483,7 +552,8 @@ def path_view(run, d, path, ranks):
              help=f"First ran short {outcome['First shortfall']}." if outcome["First shortfall"] else "Every dollar of spending was paid.")
     c.metric("Tax (personal, fund, Division 296)",
              compact(sum((x["assessment"].net_tax + x["assessment"].division_293_tax)
-                         / year_deflator(int(x["financial_year"][:4]) + 1, start, cpi) for x in result.annual)
+                         / year_deflator(int(x["financial_year"][:4]) + 1, start, cpi)
+                         for x in (*result.annual, *(result.partner_annual or ())))
                      + daily["fund_tax"].sum() + daily["division_296"].sum()))
     e.metric("Largest fall in wealth", share(largest_fall(daily)),
              help="Deepest fall of wealth below its previous high on this path, measured before subtracting any loans "
@@ -513,8 +583,11 @@ def event_log(run, result, path):
     widget = sticky(result_key(run, "event_types"), default)
     st.session_state[widget] = [k for k in st.session_state[widget] if k in kinds]
     chosen = st.multiselect("Event types", kinds, key=widget)
-    st.dataframe(events.loc[events["event"].isin(chosen)], width="stretch", hide_index=True, height=460,
-                 column_config={"amount": money_column("amount")})
+    shown = events.loc[events["event"].isin(chosen)]
+    if "owner" in shown:  # a couple's: whose money each event is about
+        names = {**owner_names(run.plan), "household": "Household"}
+        shown = shown.assign(owner=shown["owner"].map(names))
+    st.dataframe(shown, width="stretch", hide_index=True, height=460, column_config={"amount": money_column("amount")})
     st.caption("Nominal dollars, as the ledger records them.")
     name = (slug(run.plan["plan"]["name"]) + (f"-{slug(run.portfolio)}" if len(run.variants or {}) > 1 else "")
             + (f"-{run.rule}" if len(run.strategies or {}) > 1 else ""))

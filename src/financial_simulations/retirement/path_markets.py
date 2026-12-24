@@ -8,7 +8,7 @@ statistics here equal that path's row in ``PortfolioAnalysis.outcomes``.
 import numpy as np
 import pandas as pd
 
-from financial_simulations.retirement.analysis import COMBINED, PORTFOLIOS, _month_ends, _simulate
+from financial_simulations.retirement.analysis import COMBINED, _month_ends, _simulate, mixes
 from financial_simulations.retirement.real import stock_deflator
 
 
@@ -35,20 +35,25 @@ def compound(returns: np.ndarray, dates, weights: np.ndarray, rebalance: bool) -
     return values
 
 
+def series_name(title: str) -> str:
+    """A portfolio's name on a chart of markets: ``Outside super portfolio``, or a couple's title as it is."""
+    return title if "·" in title else f"{title} portfolio"
+
+
 def _portfolios(plan: dict, tickers, shares: dict) -> tuple[dict, dict, dict]:
     """The entered portfolios as ``(weights, rebalance)`` by title, the series drawn for them, and the combined mix.
 
     Alike portfolios are one series, which is also their combination. Otherwise the last value maps each drawn
     portfolio to its opening share of the combined portfolio (``PortfolioAnalysis.combined_shares``: the opening
-    outside investments and super balances), or is empty when both balances are zero.
+    outside investments and super balances), or is empty when both balances are zero. A couple can have more than two
+    (``analysis.mixes``).
     """
-    entered = {title: (np.array([plan[section]["weights"].get(t, 0.0) for t in tickers]),
-                       plan[section]["rebalance"] == "annual") for title, section in PORTFOLIOS}
-    (first, a), (second, b) = entered.items()
-    if np.allclose(a[0], b[0]) and a[1] == b[1]:
-        return entered, {ONE_PORTFOLIO: a}, {}
-    return (entered, {f"{first} portfolio": a, f"{second} portfolio": b},
-            {f"{title} portfolio": share for title, share in (shares or {}).items()})
+    entered = {mix["title"]: (np.array([mix["weights"].get(t, 0.0) for t in tickers]), mix["rebalance"]) for mix in mixes(plan)}
+    first, *others = entered.values()
+    if all(np.allclose(first[0], other[0]) and first[1] == other[1] for other in others):
+        return entered, {ONE_PORTFOLIO: first}, {}
+    return (entered, {series_name(title): mix for title, mix in entered.items()},
+            {series_name(title): share for title, share in (shares or {}).items()})
 
 
 def group_markets(plan: dict, market, portfolios, members) -> tuple[pd.DataFrame, pd.DataFrame]:

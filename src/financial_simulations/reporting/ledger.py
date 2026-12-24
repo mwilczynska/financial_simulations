@@ -12,7 +12,6 @@ from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 from matplotlib.ticker import FuncFormatter
 import numpy as np
-import pandas as pd
 
 
 ACCOUNTS = (("cash", "Outside cash", "#9a8a2e"), ("outside_investments", "Outside investments", "#126a63"),

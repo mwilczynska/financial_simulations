@@ -8,7 +8,6 @@ menu (which also saves and opens results: ADRs 0050 and 0051) and Run; only the
 open page is drawn (ADR 0047).
 """
 
-from datetime import date
 from html import escape
 
 import streamlit as st
@@ -204,7 +203,7 @@ def main():
     except PlanError as exc:
         valid, problems = None, exc.problems
     run = st.session_state.result
-    if run is not None and not hasattr(run, "variants"):  # the newest PlanRun field; an old server's modules lack it
+    if run is not None and not hasattr(run, "stages"):  # the newest PlanRun field; an old server's modules lack it
         st.session_state.result = run = None
         clear_result_caches()
     compared = run is not None and (len(run.strategies or {}) > 1 or len(run.variants or {}) > 1)
@@ -234,7 +233,7 @@ def main():
     if run is None:
         no_results(page)
         return
-    charts.BORN["date"] = date.fromisoformat(run.plan["person"]["date_of_birth"])
+    charts.set_people(run.plan)
     if page == "Outcomes":
         outcomes_page.page(run)
     elif page == "Paths":

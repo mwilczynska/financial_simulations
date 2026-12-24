@@ -10,7 +10,7 @@ A saved run is one folder per plan name, ``output/saved_runs/<plan-name>/``; sav
 | ``asset_summary.parquet`` | Each ticker's history statistics |
 | ``portfolio_draws.npz`` | The future observation dates and every path's sampled history rows (delta-encoded) |
 | ``portfolio_*.parquet`` | Portfolio history, bands, per-path outcomes and summary |
-| ``strategies/<rule>/*.parquet`` | Per strategy: path outcomes, yearly rows, account bands, month-end balances by path |
+| ``strategies/<rule>/*.parquet`` | Per strategy: path outcomes, yearly rows, account bands, month-end balances by path, and a couple's stages |
 | ``strategies/<rule>/representative/`` | The median path's full daily ledger (``ledger_store``) |
 | ``strategies/<rule>/ledgers/`` | Optional: every calculated path's full daily ledger |
 | ``portfolios/<name>/`` | Each other compared portfolio (ADR 0064): its ``portfolio_*.parquet`` and ``strategies/`` |
@@ -89,6 +89,8 @@ def _save_portfolio(own: Path, strategies: dict, tell) -> dict:
         for name in STRATEGY_FRAMES:
             frame = each.account_bands if name == "account_bands" else getattr(each, name)
             _parquet(frame, folder / f"{name}.parquet")
+        if each.stages is not None:  # a couple's stages on every path
+            _parquet(each.stages, folder / "retirement_stages.parquet")
         daily, events, record = ledger_parts(each.representative_path, each.result)
         write_ledgers([(each.representative_path, daily, events, record)], folder / "representative")
         index[rule] = {"folder": f"strategies/{rule}", "representative_path": each.representative_path,
@@ -208,10 +210,11 @@ def _derived(own: Path, info: dict, plan: dict, base: dict) -> PlanRun:
     wealth = pd.DataFrame({"Date": series["Date"], "Path": series["Path"],
                            "Status": series["Path"].map(status).to_numpy(), "Total wealth": series["Total wealth"]})
     ledgers = LedgerStore(own / "ledgers") if (own / "ledgers").is_dir() else None
+    stages = own / "retirement_stages.parquet"
     return PlanRun(plan, LedgerStore(own / "representative").read(info["representative_path"]), info["notes"], None,
                    base["rules"], base["market"], base["portfolios"], outcomes, retirement_bands,
                    int(info["representative_path"]), bands, frames["retirement_annual"], wealth, series, None,
-                   saved_ledgers=ledgers, saved_from=base["folder"])
+                   saved_ledgers=ledgers, saved_from=base["folder"], stages=_read(stages) if stages.is_file() else None)
 
 
 def load_run(folder: str | Path) -> PlanRun:

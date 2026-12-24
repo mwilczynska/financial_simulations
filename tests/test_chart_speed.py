@@ -82,13 +82,13 @@ def test_all_paths_chart_hover_needs_no_point_search(log):
     from financial_simulations.ui.theme import described, drawable
 
     paths, outcomes = many_paths()
-    charts.BORN["date"] = date(1972, 9, 15)
+    charts.PEOPLE["births"] = [("Your age", date(1972, 9, 15))]
     try:
         chart, drawn, _ = charts.all_paths_chart(paths, None, outcomes, log=log)
         spec = described(chart)  # validated: the test suite turns Altair's schema validation on
         sent = drawable(chart)
     finally:
-        charts.BORN["date"] = None
+        charts.PEOPLE["births"] = []
     assert sum(drawn.values()) == 60
     assert spec["usermeta"] == {"embedOptions": {"renderer": "canvas"}}
     hover = next(p for p in spec["params"] if p["name"] == "path_hover")

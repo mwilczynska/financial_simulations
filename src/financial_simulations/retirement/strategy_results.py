@@ -10,9 +10,11 @@ import numpy as np
 import pandas as pd
 
 from financial_simulations.reporting.palette import BOLD_SERIES
-from financial_simulations.retirement.flows import HOUSEHOLD
+from financial_simulations.retirement.couples import PEOPLE, own
+from financial_simulations.retirement.flows import HOUSEHOLD, OWN_SALARIES
 from financial_simulations.retirement.outcomes import (TIERS, full_age_pension_by_year, path_outcomes, retired_by_age,
                                                        retirement_ages)
+from financial_simulations.retirement.plan import holders, is_couple
 
 
 # Short names and fixed colours by strategy, never by rank. The four colours are the first four slots of the
@@ -23,7 +25,7 @@ STRATEGY_COLOURS = {"fixed": "#2a78d6", "guyton_klinger": "#eb6834", "vanguard":
 
 # Flows that leave wealth are shown as positive amounts paid; the others keep their sign.
 OUTFLOWS = tuple(label for _, label, sign in HOUSEHOLD if sign < 0)
-FLOW_CHOICES = tuple(label for _, label, _ in HOUSEHOLD) + ("Inflation",)
+FLOW_CHOICES = tuple(label for _, label, _ in (HOUSEHOLD[0], *OWN_SALARIES, *HOUSEHOLD[1:])) + ("Inflation",)
 DEFAULT_FLOW = "Spending"
 
 
@@ -83,9 +85,9 @@ def portfolio_colours(names) -> dict:
     return {name: BOLD_SERIES[i % len(BOLD_SERIES)] for i, name in enumerate(names)}
 
 
-def _retirement(key):
+def _retirement(key, who="you"):
     def how(run, outcomes):
-        summary = retirement_ages(run.plan, run.retirement_paths)
+        summary = retirement_ages(run.plan, run.retirement_paths, who)
         return np.nan if summary is None else summary[key]
     return how
 
@@ -108,8 +110,14 @@ FALL_MEASURES = (
 
 def portfolio_measures(plan: dict) -> tuple:
     """The rows for compared portfolios: when the paths retire (with a wealth target), the strategies' rows, and
-    the largest fall in wealth."""
-    return (*(RETIREMENT_MEASURES if plan["person"].get("retire_at_wealth") else ()), *MEASURES, *FALL_MEASURES)
+    the largest fall in wealth. A couple's retirement rows are for each person with a target of their own."""
+    if is_couple(plan):
+        retiring = tuple((own(name, who), kind, _retirement(key, who))
+                         for who, holder in zip(PEOPLE, holders(plan)) if holder["person"].get("retire_at_wealth")
+                         for (name, kind, _), key in zip(RETIREMENT_MEASURES, ("median", "P10", "P90", "reached")))
+    else:
+        retiring = RETIREMENT_MEASURES if plan["person"].get("retire_at_wealth") else ()
+    return (*retiring, *MEASURES, *FALL_MEASURES)
 
 
 def comparison_table(strategies: dict, measures=MEASURES, outcomes: dict | None = None) -> pd.DataFrame:
@@ -127,11 +135,12 @@ def comparison_table(strategies: dict, measures=MEASURES, outcomes: dict | None 
     return pd.DataFrame(rows)
 
 
-def retirement_age_lines(runs: dict, column: str = "Portfolio") -> pd.DataFrame:
-    """With a wealth target: the share of paths retired by each age, for each compared result. Empty without one."""
+def retirement_age_lines(runs: dict, column: str = "Portfolio", who: str = "you") -> pd.DataFrame:
+    """With a wealth target: the share of paths retired by each age, for each compared result. Empty without one.
+    For a couple ``who`` says whose retirement."""
     frames = []
     for name, run in runs.items():
-        summary = retirement_ages(run.plan, run.retirement_paths)
+        summary = retirement_ages(run.plan, run.retirement_paths, who)
         if summary is not None:
             frames.append(retired_by_age(summary["ages"]).assign(**{column: name}))
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["Age", "Share retired", column])

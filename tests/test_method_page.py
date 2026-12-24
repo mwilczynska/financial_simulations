@@ -13,7 +13,8 @@ from financial_simulations.ui import method_page
 
 
 TEXTS = (method_page.OVERVIEW, method_page.DOLLARS, method_page.MARKETS, method_page.LEDGER, method_page.SPENDING,
-         method_page.TAX, method_page.AGE_PENSION, method_page.PROPERTY, method_page.RESULTS, method_page.ASSUMPTIONS)
+         method_page.TAX, method_page.AGE_PENSION, method_page.PROPERTY, method_page.RESULTS, method_page.ASSUMPTIONS,
+         method_page.COUPLE)
 
 
 def test_fill_replaces_every_placeholder_and_rejects_an_unknown_one():
@@ -30,6 +31,26 @@ def test_page_text_keeps_percent_signs_and_dollar_amounts_out_of_the_maths():
         # Placeholders hold formatted figures (with % and escaped $), which would break inside a formula.
         for formula in pieces[1::2]:
             assert "[[" not in formula and "%" not in formula, formula
+
+
+def test_a_couples_words_replace_every_one_of_a_single_persons():
+    """Each wording that differs has a couple's version, and between them they fill the couple's own tab."""
+    from financial_simulations.retirement.plan import with_partner
+    from financial_simulations.rules.au.parameters import load_ruleset
+
+    plan = default_plan()
+    with_partner(plan)
+    plan["person"]["name"], plan["partner"]["person"]["name"] = "Alex", "Sam"
+    plan["investment_property"].update(value=600000.0, owned_share=0.7)
+    words = method_page.couple_words(normalize_plan(plan), load_ruleset("2026-27"), [93, 91])
+    assert set(method_page.SINGLE_WORDS) <= set(words)
+    text = method_page.fill(method_page.COUPLE, words)
+    assert "[[" not in text and "Alex 70%, Sam 30%" in text and "Alex is 93 and Sam is 91" in text
+    assert words["sapto_from"] == "\\$31,847" and words["sapto_out"] == "\\$44,663" and words["pension_each"] == "\\$933.00"
+    # The projection table has the couple's own limits.
+    rules = method_page.projected_rules(plan, "2028-29")
+    table = method_page.projection_table(rules, date(2026, 7, 1), 0.025, homeowner=True, couple=True)
+    assert "| Age Pension assets limit, combined | \\$499,000 |" in table and "| Full Age Pension for the two of you, a year | \\$48,516 |" in table
 
 
 def test_projected_rule_tables_show_fixed_and_indexed_amounts():

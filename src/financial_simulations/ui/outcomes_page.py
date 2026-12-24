@@ -7,17 +7,18 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import (BLUE, FLOW_COLOURS, INK, MAGENTA, RETIREMENT_COLOURS, SURFACE,
+from financial_simulations.reporting.palette import (BLUE, INK, MAGENTA, RETIREMENT_COLOURS, SURFACE,
                                                      TIER_COLOURS, YELLOW)
 from financial_simulations.retirement.paths import OPTIONAL_SERIES
 from financial_simulations.retirement.outcomes import (BAND_NAMES, FULL_RATE_SHARE, TIERS, band_width,
                                                        ending_percentiles, group_spending, retired_by_age,
                                                        retirement_bands, retirement_kinds, tier_shares)
+from financial_simulations.retirement.plan import is_couple
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.superannuation import age_on
-from financial_simulations.ui import charts
+from financial_simulations.ui import charts, people
 from financial_simulations.ui.results import derived, header, kept_tabs, strategy_text
-from financial_simulations.ui.state import (affected, compact, dollars, fit, key, money_column, percent_column,
+from financial_simulations.ui.state import (affected, compact, fit, key, money_column, percent_column,
                                             percentile_table, plural, result_key, share, sticky, sticky_choice)
 from financial_simulations.ui.theme import (MEDIUM, card, chart_title, draw_once, draw_specification, drawable, explain,
                                              legend, once, tier_headline)
@@ -29,6 +30,7 @@ TIER_NOTES = {TIERS[0]: "Paid for everything and never drew the Age Pension.",
               TIERS[2]: "Never ran out, but fell to the full Age Pension: close to ruin.",
               TIERS[3]: "Could not pay all spending or tax at some point."}
 TABS = ("Wealth", "Risk over time", "Spending", "Age Pension", "Money in and out", "Tables")
+EACH = "Each of you"  # a couple's extra tab, before the tables
 
 
 def page(run):
@@ -37,14 +39,17 @@ def page(run):
     outcomes = d.outcomes
     notes = run_notes(run, d)
     st.caption(f"{plural(len(outcomes), 'market path')} through the daily tax ledger, {d.start:%d %B %Y} to "
-               f"{d.end:%d %B %Y} (age {d.end_age}). All amounts are in today's dollars."
+               f"{d.end:%d %B %Y} ({d.ages_at_end()}). All amounts are in today's dollars."
                + (f" Portfolio: {run.portfolio}." if len(run.variants or {}) > 1 else "")
                + (f" Strategy: {STRATEGY_NAMES[run.rule]}." if len(run.strategies or {}) > 1 else "")
                + (f" {plural(len(notes), 'note')} on this run {'is' if len(notes) == 1 else 'are'} at the foot of the "
                   "page." if notes else ""))
     headline(run, d)
-    tabs = kept_tabs(result_key(run, "outcome_tabs"), list(TABS))
-    bodies = (wealth_tab, risk_tab, spending_tab, age_pension_tab, flows_tab, tables_tab)
+    bodies = dict(zip(TABS, (wealth_tab, risk_tab, spending_tab, age_pension_tab, flows_tab, tables_tab)))
+    if d.couple:
+        tables = bodies.pop("Tables")
+        bodies.update({EACH: lambda run: people.each_of_you_tab(run, d), "Tables": tables})
+    tabs, bodies = kept_tabs(result_key(run, "outcome_tabs"), list(bodies)), bodies.values()
     for tab, body in zip(tabs, bodies):
         if tab.open:
             with tab:
@@ -70,10 +75,12 @@ def run_notes(run, d):
                      "the shares on this page are conditional on the others: "
                      + "; ".join(f"{count} × {reason}" for reason, count in reasons.items()))
     if d.end_age < SHORT_HORIZON_AGE:
-        notes.append(f"The simulation stops at age {d.end_age}, so the outcome shares cover only the years to "
+        notes.append(("The simulation stops at" if not d.couple else "The simulation stops when")
+                     + f" {d.ages_at_end()}, so the outcome shares cover only the years to "
                      f"{d.end.year}: money can still run out later"
                      + (", and the Age Pension (from 67) is not reached" if d.pension_from > d.end else "")
-                     + f". Raise *Years to simulate* (Plan, Assumptions) to run to age {SHORT_HORIZON_AGE} or beyond.")
+                     + f". Raise *Years to simulate* (Plan, Assumptions) to run to age {SHORT_HORIZON_AGE} or beyond"
+                     + (" for the younger of you." if d.couple else "."))
     return notes
 
 
@@ -83,18 +90,19 @@ def headline(run, d):
     counts = {tier: int((outcomes["Outcome"] == tier).sum()) for tier in TIERS}
     with card("headline"):
         chart_title("Will the money last?",
-                    f"Every path, by the worst it reached before {d.end:%B %Y} (age {d.end_age}).")
+                    f"Every path, by the worst it reached before {d.end:%B %Y} ({d.ages_at_end()}).")
         tier_headline(shares, counts, TIER_NOTES)
     spending = outcomes["Average retired-year spending"].dropna()
     a, b, c, e = st.columns(4)
     a.metric("Average spending per retired year", compact(float(spending.median())) if len(spending) else "–",
-             help="Each path's spending actually paid, averaged over its full retired financial years; this is the median "
-                  "path. " + (f"One path in ten averaged less than {compact(float(spending.quantile(0.1)))}." if len(spending)
+             help="Each path's spending actually paid, averaged over its full retired financial years"
+                  + (" (once you have both retired)" if d.couple else "") + "; this is the median path. " + (f"One path in ten averaged less than {compact(float(spending.quantile(0.1)))}." if len(spending)
                               else "Retirement starts after the horizon."))
     # Runs saved before spendable wealth existed have only total wealth, which then had no property in it.
     spendable = outcomes.get("Spendable wealth at retirement", outcomes["Wealth at retirement"])
     b.metric("Median spendable wealth at retirement", compact(spendable.median()),
-             help="On your retirement date: cash, outside investments and super, less any home loan. An investment "
+             help=("On the day the second of you retires" if d.couple else "On your retirement date")
+                  + ": cash, outside investments and super, less any home loan. An investment "
                   "property's equity is left out, because it is never sold; median total wealth including it was "
                   f"{compact(outcomes['Wealth at retirement'].median())}.")
     c.metric("Median ending wealth", compact(outcomes["Ending wealth after tax owed"].median()),
@@ -102,8 +110,10 @@ def headline(run, d):
                   f"{compact(outcomes['Ending wealth'].median())}.")
     e.metric("Bad case: ending wealth", compact(float(outcomes["Ending wealth after tax owed"].quantile(0.05))),
              help="The 5th percentile: one path in twenty ended lower than this.")
-    if d.retirement is not None:
-        retirement_card(run, d.retirement)
+    if d.couple:
+        people.stages_card(run, d)
+    if d.retirements:
+        retirement_card(run, d.retirements)
     with st.expander(f"Your plan in brief: {STRATEGY_NAMES[run.rule]} spending", icon=":material/description:"):
         st.markdown(strategy_text(plan))
 
@@ -159,16 +169,24 @@ RETIREMENT_VIEWS = ("Cumulative", "Distribution")
 
 
 @st.fragment
-def retirement_card(run, summary):
+def retirement_card(run, summaries):
     """When the paths retired, for a plan with a wealth target (ADR 0063): the share retired by each age, or the
-    share retiring in each band of age (ADR 0069). A fragment, so switching the view redraws only this card."""
-    measure = "total wealth" if summary["measure"] == "total" else "spendable wealth"
-    earliest, latest = summary["earliest"], summary["latest"]
+    share retiring in each band of age (ADR 0069). A couple's card shows one person with a target at a time. A
+    fragment, so switching the view redraws only this card."""
+    couple = is_couple(run.plan)
     with card("retirement_age"):
+        name = next(iter(summaries))
+        if len(summaries) > 1:
+            name = st.segmented_control("Whose retirement", list(summaries), required=True, label_visibility="collapsed",
+                                        key=sticky_choice("retirement_person", list(summaries)))
+        summary = summaries[name]
+        measure = ("the household's " if couple else "") + ("total" if summary["measure"] == "total" else "spendable") + " wealth"
+        earliest, latest = summary["earliest"], summary["latest"]
         left, right = st.columns([4, 1.5], vertical_alignment="center")
         with left:
-            chart_title("When you retire",
-                        f"The day after {measure} first reaches {compact(summary['target'])} in today's dollars, "
+            chart_title("When you retire" if not couple or name == "You" else f"When {name} retires",
+                        f"The day after {measure} first reaches "
+                        f"{compact(summary['target'])} in today's dollars, "
                         + (f"not before age {earliest} and " if earliest else "")
                         + f"no later than age {latest}. Each path has its own date.")
         with right:
@@ -182,9 +200,9 @@ def retirement_card(run, summary):
                  help=f"The share of paths whose wealth reached the target before age {latest}. The others "
                       f"retired at {latest} without reaching it.")
         if view == RETIREMENT_VIEWS[1]:
-            draw_once(("retirement_bands", id(run)), lambda: retirement_distribution_chart(summary))
+            draw_once(("retirement_bands", id(run), name), lambda: retirement_distribution_chart(summary))
         else:
-            draw_once(("retirement_ages", id(run)), lambda: retirement_chart(summary))
+            draw_once(("retirement_ages", id(run), name), lambda: retirement_chart(summary))
         explain("**Cumulative** is the share of paths that had retired by each age: it climbs from 0% to 100%, and "
                 "the age where it crosses 50% is the median. **Distribution** is the share of paths that retired in "
                 "each band of age, so the bars add up to 100%; the band is wider when there are fewer paths, so that "
@@ -249,12 +267,14 @@ def wealth_tab(run):
         chart_title("Range of outcomes", "Median, middle half and 90% of paths at each month end.")
         left, right = st.columns([4, 1], vertical_alignment="center")
         with left:
-            choice = st.segmented_control("Account", names, required=True, label_visibility="collapsed",
-                                          key=sticky_choice(result_key(run, "wealth_series"), names, names[0]))
+            # A couple's accounts are too many for a row of buttons.
+            widget = sticky_choice(result_key(run, "wealth_series"), names, names[0])
+            choice = (st.selectbox("Account", names, key=widget, format_func=d.named, label_visibility="collapsed") if d.couple else
+                      st.segmented_control("Account", names, required=True, label_visibility="collapsed", key=widget))
         with right:
             wide = st.toggle("Log scale", key=sticky(result_key(run, "wealth_bands_log"), True))
         draw_once(("wealth_bands", id(run), choice, wide), lambda: charts.band_chart(
-            bands_all.loc[bands_all["Series"] == choice], f"{choice}, today's dollars" + (" · log scale" if wide else ""),
+            bands_all.loc[bands_all["Series"] == choice], f"{d.named(choice)}, today's dollars" + (" · log scale" if wide else ""),
             symlog=wide, marks=d.marks))
         explain("Dark band: the middle half of paths (25th to 75th percentile). Light band: 90% of paths (5th to 95th). "
                 "Line: the median. The bands are worked out month by month, so no single path follows them. "
@@ -268,9 +288,12 @@ def ruin_metrics(run, d):
     outcomes = d.outcomes
     total = len(outcomes)
     depleted = outcomes.loc[outcomes["Status"] == "depleted"]
-    access = d.marks.loc[d.marks["Event"].str.contains("Super accessible"), "Date"] if len(d.marks) else pd.Series(dtype="datetime64[ns]")
     first = pd.to_datetime(depleted["First shortfall"].replace("", None)).dropna()
-    early = (first < access.iloc[0]).sum() if len(access) else 0
+    if d.couple:
+        early = int((first < d.all_access.reindex(first.index)).sum())
+    else:
+        access = d.marks.loc[d.marks["Event"].str.contains("Super accessible"), "Date"] if len(d.marks) else pd.Series(dtype="datetime64[ns]")
+        early = (first < access.iloc[0]).sum() if len(access) else 0
     ages = [age_on(d.born, day.date()) for day in first]
     start = d.start_wealth
     a, b, c, e = st.columns(4)
@@ -280,11 +303,19 @@ def ruin_metrics(run, d):
     b.metric("Ruin or full Age Pension", share(float(outcomes["Outcome"].isin(TIERS[2:]).mean())),
              help="Paths that ran out, plus paths that never ran out but fell far enough to be paid the full Age "
                   "Pension in at least one year: ruin and near ruin together.")
-    c.metric("Median age money first ran short", f"{int(np.median(ages))}" if ages else "–",
-             help="Among paths that ran short, the median age at the first unpaid spending.")
-    e.metric("Ran short before super was accessible", share(early / total),
-             help="Paths whose first shortfall came before super could be withdrawn: outside money alone was not "
-                  "enough to bridge to the access date.")
+    if d.couple:
+        c.metric("Median year money first ran short", f"{int(first.dt.year.median())}" if len(first) else "–",
+                 help="Among paths that ran short, the median year of the first unpaid spending. The stages card above shows "
+                      "whether you were working then.")
+        e.metric("Ran short before you could both reach super", share(early / total),
+                 help="Paths whose first shortfall came while at least one of you could not yet withdraw super: the money "
+                      "within reach was not enough to bridge to that date.")
+    else:
+        c.metric("Median age money first ran short", f"{int(np.median(ages))}" if ages else "–",
+                 help="Among paths that ran short, the median age at the first unpaid spending.")
+        e.metric("Ran short before super was accessible", share(early / total),
+                 help="Paths whose first shortfall came before super could be withdrawn: outside money alone was not "
+                      "enough to bridge to the access date.")
     a, b, c, e = st.columns(4)
     a.metric("Outside money ever ran out", share(float((outcomes["Outside money runs out"] != "").mean())),
              help="Share of paths where cash and outside investments reached zero at some point (super may still "
@@ -298,6 +329,10 @@ def ruin_metrics(run, d):
                   "retirement even in flat markets.")
 
 
+# A couple have two ages, so their Age Pension starts in a year.
+PENSION_STARTS = {False: "Age Pension starts at age", True: "Age Pension starts in"}
+
+
 def tier_table(d):
     """One row per outcome tier: how many paths, and what those paths looked like."""
     outcomes, rows = d.outcomes, []
@@ -306,13 +341,13 @@ def tier_table(d):
         if part.empty:
             continue
         first = pd.to_datetime(part["Age Pension first paid"].replace("", None)).dropna()
-        ages = [age_on(d.born, day.date()) for day in first]
+        starts = [day.year if d.couple else age_on(d.born, day.date()) for day in first]
         years = part.loc[part["Age Pension years"] > 0, "Age Pension years"]
         rows.append({"Outcome": tier, "Paths": len(part), "Share of paths": 100 * len(part) / len(outcomes),
                      "Wealth at retirement": float(part["Wealth at retirement"].median()),
                      "Ending wealth": float(part["Ending wealth"].median()),
                      "Average retired-year spending": float(part["Average retired-year spending"].median()),
-                     "Age Pension starts at age": float(np.median(ages)) if ages else None,
+                     PENSION_STARTS[d.couple]: float(np.median(starts)) if starts else None,
                      "Years on Age Pension": float(years.median()) if len(years) else None,
                      "Age Pension share of spending": 100 * float(part["Age Pension share of retired spending"].median())})
     return pd.DataFrame(rows)
@@ -331,9 +366,9 @@ def risk_tab(run):
         explain(f"Each path is in one state each financial year. **Ran out** holds from the first year with unpaid "
                 f"spending onward, even if the path later recovers (for example once super becomes accessible). **Full "
                 f"Age Pension** is a year paid at least {FULL_RATE_SHARE:.0%} of the maximum single rate, which happens "
-                "only when assets are under the full-pension limit (about \\$333,000 for a homeowner today). **Part Age "
-                "Pension** is any smaller amount, paid once assets fall below the cut-off (about \\$746,000 for a "
-                "homeowner today). **Self-funded** years receive none, including every year before Age Pension age. A "
+                f"only when assets are under the full-pension limit (about {d.pension_limits[0]} today). **Part Age "
+                f"Pension** is any smaller amount, paid once assets fall below the cut-off (about {d.pension_limits[1]} "
+                "today). **Self-funded** years receive none, including every year before Age Pension age. A "
                 "path can move back up: a market recovery can end a part pension. The headline tiles count each path "
                 "once, by the worst state it ever reached, so they are at least as large as the final year here.")
     with card("tiers"):
@@ -345,7 +380,8 @@ def risk_tab(run):
             "Wealth at retirement": money_column("Wealth at retirement"), "Ending wealth": money_column("Ending wealth"),
             "Average retired-year spending": money_column("Average retired-year spending",
                                                           "Spending paid, averaged over the path's full retired years."),
-            "Age Pension starts at age": st.column_config.NumberColumn(format="%.0f", help="Median age at the first payment."),
+            PENSION_STARTS[d.couple]: st.column_config.NumberColumn(format="%.0f", help=(
+                "Median year of the first payment to either of you." if d.couple else "Median age at the first payment.")),
             "Years on Age Pension": st.column_config.NumberColumn(format="%.0f", help="Median number of financial years with any Age Pension."),
             "Age Pension share of spending": percent_column("Age Pension share of spending",
                                                             "Age Pension received over spending paid, across the path's "
@@ -367,7 +403,8 @@ def spending_tab(run):
     a, b, c, e = st.columns(4)
     a.metric("Starting spending (median)" if spending["retirement"] == "percent" else "Starting spending",
              compact(float(starts.median())),
-             help=(f"{spending['retirement_percent']:.1%} of each path's total wealth on your retirement date. 5th to 95th "
+             help=(f"{spending['retirement_percent']:.1%} of each path's total wealth on "
+                   + ("the day the second of you retires" if d.couple else "your retirement date") + ". 5th to 95th "
                    f"percentile: {compact(float(starts.quantile(0.05)))} to {compact(float(starts.quantile(0.95)))}."
                    if spending["retirement"] == "percent" else
                    "Your first retired-year spending (the same on every path). As a share of wealth at retirement it is "
@@ -443,34 +480,39 @@ def age_pension_tab(run):
     outcomes, annual = d.outcomes, d.annual
     end_year = int(annual["FY ending"].max()) if len(annual) else 0
     if not len(annual) or d.pension_from > date(end_year, 6, 30):
-        st.info(f"You reach Age Pension age on {d.pension_from:%d %B %Y}, after the horizon. Raise *Years to simulate* "
+        st.info(f"{'The older of you reaches' if d.couple else 'You reach'} Age Pension age on {d.pension_from:%d %B %Y}, "
+                "after the horizon. Raise *Years to simulate* "
                 "(Plan, Assumptions) to run past it.")
         return
     received = outcomes["Age Pension received"] > 0
     first = pd.to_datetime(outcomes.loc[received, "Age Pension first paid"])
-    ages = [age_on(d.born, day.date()) for day in first]
+    starts = [day.year if d.couple else age_on(d.born, day.date()) for day in first]
+    full = "the full rate for a couple" if d.couple else "the full single rate"
     years = annual.loc[annual["FY ending"] > d.pension_from.year + (d.pension_from.month >= 7)]
     paid_years = years.loc[years["Age Pension"] > 0, "Age Pension"]
-    full_now = float(d.full_rate.iloc[0]) if len(d.full_rate) else float("nan")
+    full_now = (2 if d.couple else 1) * float(d.full_rate.iloc[0]) if len(d.full_rate) else float("nan")
     a, b, c, e = st.columns(4)
     a.metric("Paths that receive any Age Pension", share(float(received.mean())),
              help="Share of paths paid at least one fortnight of Age Pension before the horizon, including paths that "
                   "also ran out.")
     b.metric("Paths that reach the full rate", share(float((outcomes["Full Age Pension years"] > 0).mean())),
              help=f"Share of paths with at least one financial year paid {FULL_RATE_SHARE:.0%} or more of the maximum "
-                  "single rate, including paths that also ran out.")
-    c.metric("Median age it starts", f"{int(np.median(ages))}" if ages else "–",
-             help="Among paths that receive it, the median age at the first payment. Later than 67 means the assets "
+                  + ("for whichever of you had turned 67" if d.couple else "single rate")
+                  + ", including paths that also ran out.")
+    c.metric("Median year it starts" if d.couple else "Median age it starts", f"{int(np.median(starts))}" if starts else "–",
+             help="Among paths that receive it, the median "
+                  + ("year of the first payment to either of you. Later than the year the older of you turns 67" if d.couple else
+                     "age at the first payment. Later than 67") + " means the assets "
                   "or income test paid nothing until wealth fell.")
     e.metric("Typical year's Age Pension", compact(float(paid_years.median())) if len(paid_years) else "–",
-             help="Median Age Pension in the years it is paid. The full single rate is about "
-                  f"{compact(full_now)} a year now.")
+             help=f"Median Age Pension in the years it is paid. {full[0].upper() + full[1:]} is about "
+                  f"{compact(full_now)} a year now" + (", for the two of you together." if d.couple else "."))
     paid = years.loc[years["Age Pension"] > 0]
     if len(paid):
         with card("apbands"):
             chart_title("Age Pension paid each year, among the paths receiving it",
-                        "Median, middle half and 90% of the paths paid any Age Pension that year. Dashed line: the full "
-                        "single rate.")
+                        f"Median, middle half and 90% of the paths paid any Age Pension that year. Dashed line: {full}"
+                        + (", or one person's until the younger of you turns 67." if d.couple else "."))
             def pension_bands():
                 bands = charts.quantile_bands(paid, "FY ending", "Age Pension")
                 full = d.full_rate.rename_axis("FY ending").reset_index(name="Full rate")
@@ -479,7 +521,8 @@ def age_pension_tab(run):
                 line = alt.Chart(full).mark_line(color=INK, strokeDash=[5, 3], strokeWidth=1.5).encode(
                     x="FY ending:Q", y="Full rate:Q",
                     tooltip=[*charts.year_tooltip(),
-                             alt.Tooltip("Full rate:Q", title="Full single rate for the year", format="$,.0f")])
+                             alt.Tooltip("Full rate:Q", title="Full rate for the year" if d.couple else
+                                         "Full single rate for the year", format="$,.0f")])
                 return alt.layer(charts.band_chart(bands, "Age Pension per year, today's dollars", color=YELLOW,
                                                    x="FY ending:Q"), line)
 
@@ -490,9 +533,9 @@ def age_pension_tab(run):
                     "than the line when it has 27 pension paydays. "
                     "The Age Pension rises as your own wealth falls: on paths where markets did badly it pays more, "
                     "which cushions late retirement. Paths with large balances get none until their assets fall below "
-                    "the assets-test cut-off (about \\$746,000 for a homeowner today), and the full rate needs assets "
-                    "under about \\$333,000. Rules follow Services Australia's single rates, assets and income tests and "
-                    "deeming; see the methodology for what is approximated.")
+                    f"the assets-test cut-off (about {d.pension_limits[1]} today), and the full rate needs assets "
+                    f"under about {d.pension_limits[0]}. Rules follow Services Australia's {'couple' if d.couple else 'single'} "
+                    "rates, assets and income tests and deeming; see the methodology for what is approximated.")
     on_pension = outcomes.loc[received & (outcomes["Status"] != "depleted")]
     if len(on_pension):
         with card("apwho"):
@@ -517,9 +560,10 @@ def flows_tab(run):
         return
     a, b, c, e = st.columns(4)
     a.metric("Wealth at start", compact(d.start_wealth), help="The same on every path: your wealth today.")
-    b.metric("Median wealth when super is accessible", compact(outcomes["Wealth when super accessible"].median()),
-             help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
-                  "is after the start.")
+    b.metric("Median wealth when you can both reach super" if d.couple else "Median wealth when super is accessible",
+             compact(outcomes["Wealth when super accessible"].median()),
+             help="Total wealth on the first day super can be withdrawn (preservation age and retirement)"
+                  + (" by both of you" if d.couple else "") + ", when that is after the start.")
     c.metric("Median total tax", compact(float((outcomes["Personal tax assessed"] + outcomes["Fund tax"]
                                                 + outcomes["Division 296 tax"]).median())),
              help="Each path's personal tax assessed, super fund tax and Division 296 tax over the horizon; the median "
@@ -530,7 +574,7 @@ def flows_tab(run):
 
     def typical():
         long = annual.melt(["Path", "FY ending"], value_vars=columns, var_name="Flow", value_name="AUD")
-        long["Flow"] = long["Flow"].str.replace("Flow: ", "", regex=False)
+        long["Flow"] = long["Flow"].str.replace("Flow: ", "", regex=False).map(d.named)
         stats = long.groupby(["FY ending", "Flow"])["AUD"].quantile([0.25, 0.5, 0.75]).unstack().reset_index()
         stats.columns = ["FY ending", "Flow", "P25", "Median", "P75"]
         stats = stats.groupby("Flow").filter(lambda g: g[["P25", "Median", "P75"]].abs().max().max() > 1e-6)
@@ -541,7 +585,7 @@ def flows_tab(run):
         wealth = [c for c in ("Wealth at start of year", "Wealth at end of year") if c in annual]
         if wealth:
             net = net.merge(annual.groupby("FY ending")[wealth].median().reset_index(), on="FY ending")
-        order = [f for f in FLOW_COLOURS if f in set(stats["Flow"])]
+        order = [f for f in charts.flow_palette() if f in set(stats["Flow"])]
         x = alt.X("FY ending:Q", axis=charts.fy_axis(annual), scale=charts.fy_scale(annual))
         additions = (annual.groupby("FY ending")["Added to outside investments"].median().reset_index(name="AUD")
                      if "Added to outside investments" in annual else pd.DataFrame(columns=["FY ending", "AUD"]))
@@ -631,14 +675,15 @@ def tables_tab(run):
             for field in rates:
                 if field in table:
                     table[field] = table[field] * 100
-            return table
+            return table.rename(columns=d.named)
 
         table = once(("every_path", id(run)), every_path)
         money = ("Ending wealth", "Ending outside wealth", "Ending super and pension", "Ending wealth after tax owed",
                  "Tax owed at end", "Wealth at retirement", "Wealth when super accessible", "Spending paid",
                  "Spending shortfall", "Unpaid tax", "Personal tax assessed", "Fund tax", "Division 296 tax",
                  "Age Pension received", "Pension payments", "Pension balance at start", "Average retired-year spending",
-                 "Starting retirement spending", "Lowest retired-year spending")
+                 "Starting retirement spending", "Lowest retired-year spending", "Wealth at first retirement",
+                 *(d.named(c) for c in outcomes.columns if ": " in c and outcomes[c].dtype.kind == "f" and "age" not in c.split(":")[0].split()))
         st.dataframe(table, width="stretch", hide_index=True, height=420, column_config={
             "Path": st.column_config.NumberColumn("Path", format="%d", pinned=True),
             "Outcome": st.column_config.TextColumn("Outcome", pinned=True),

@@ -7,7 +7,8 @@ calculated path is therefore put in one of four tiers, the worst it reached:
   left cannot settle).
 * **Full Age Pension**: funded, with at least one financial year paid ``FULL_RATE_SHARE`` or more of the maximum
   single rate. The maximum rate is paid only when both means tests reduce it by nothing, so assessable assets are
-  below the full-pension limit: the path is close to ruin.
+  below the full-pension limit: the path is close to ruin. A couple's year is compared with the partnered maximum of
+  everyone old enough to be paid in it.
 * **Part Age Pension**: funded and paid some Age Pension, never a full-rate year.
 * **Self-funded**: funded and never paid any Age Pension.
 
@@ -18,15 +19,18 @@ Amounts are in today's dollars, as in ``paths._summarise``. A path's average ret
 *spending paid* over its full retired financial years, so shortfalls lower it.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 
+from financial_simulations.retirement.couples import PEOPLE, own
+from financial_simulations.retirement.plan import holders, is_couple, retirement_window
 from financial_simulations.retirement.real import year_deflator
 from financial_simulations.rules.au.age_pension import FORTNIGHTS, maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.projection import ProjectionAssumptions, project_rulesets
+from financial_simulations.rules.au.superannuation import birthday
 
 
 TIERS = ("Self-funded", "Part Age Pension", "Full Age Pension", "Ran out")
@@ -40,7 +44,9 @@ PATH_GROUPS = (("Worst 1%", 0.0, 0.01), ("Worst 5%", 0.0, 0.05), ("Worst 10%", 0
 
 
 def full_age_pension_by_year(plan: dict) -> pd.Series:
-    """The maximum single Age Pension for a whole financial year, in today's dollars, by the year it ends in.
+    """The household's maximum Age Pension for a whole financial year, in today's dollars, by the year it ends in: the
+    single maximum, or a couple's partnered maximum for each person whose first payment falls by the end of that year
+    (one of them in the years before that, when nothing is paid).
 
     Twenty-six fortnights of that year's projected maximum rate (basic rate indexed to wages, supplements to CPI,
     as the ledger pays it), deflated on the same financial-year step as the ledger's flows.
@@ -51,7 +57,12 @@ def full_age_pension_by_year(plan: dict) -> pd.Series:
     cpi = plan["assumptions"]["cpi_annual"]
     rules = project_rulesets(load_ruleset("2026-27"), f"{last}-{(last + 1) % 100:02d}",
                              ProjectionAssumptions(cpi, plan["assumptions"]["wage_growth_annual"]))
-    return pd.Series({int(label[:4]) + 1: FORTNIGHTS * maximum_rate(rule) / year_deflator(int(label[:4]) + 1, start, cpi)
+    couple = is_couple(plan)
+    turning = [birthday(holder["person"]["date_of_birth"], next(iter(rules.values()))["age_pension_age"])
+               for holder in holders(plan)]
+    paid = lambda rule: max(1, sum(day + timedelta(days=14) <= rule.end for day in turning)) if couple else 1
+    return pd.Series({int(label[:4]) + 1: (paid(rule) * FORTNIGHTS * maximum_rate(rule, couple=couple)
+                                           / year_deflator(int(label[:4]) + 1, start, cpi))
                       for label, rule in rules.items()}, name="Full Age Pension", dtype=float)
 
 
@@ -100,26 +111,29 @@ def path_outcomes(paths: pd.DataFrame, annual: pd.DataFrame, full_rate) -> pd.Da
     return calculated
 
 
-def retirement_ages(plan: dict, paths: pd.DataFrame) -> dict | None:
+def retirement_ages(plan: dict, paths: pd.DataFrame, who: str = "you") -> dict | None:
     """With a wealth target (ADR 0063): when the calculated paths retired; ``None`` for a plan without one.
+
+    For a couple ``who`` (``you`` or ``partner``) says whose retirement, and it is ``None`` when that person has no
+    target of their own.
 
     ``ages`` are the paths' retirement ages in ascending order; ``reached`` is the share of paths whose target was
     reached before the latest age (``latest``). ``earliest`` is the first age the target may retire them at (0 for
     none) and ``rule`` how the target and the planned age combine (``plan.retirement_window``, ADR 0066).
     """
-    from financial_simulations.retirement.plan import retirement_window
-
-    if not plan["person"].get("retire_at_wealth") or "Retirement age" not in paths:
+    couple = is_couple(plan)
+    holder = holders(plan)[PEOPLE.index(who)]
+    column, person = own("Retirement age", who) if couple else "Retirement age", holder["person"]
+    if not person.get("retire_at_wealth") or column not in paths:
         return None
-    ages = np.sort(paths.loc[paths["Status"] != "unsupported", "Retirement age"].dropna().to_numpy(dtype=float))
+    ages = np.sort(paths.loc[paths["Status"] != "unsupported", column].dropna().to_numpy(dtype=float))
     if not len(ages):
         return None
-    earliest, latest = retirement_window(plan)
+    earliest, latest = retirement_window(holder)
     return {"ages": ages, "median": float(np.median(ages)), "P10": float(np.quantile(ages, 0.1)),
             "P90": float(np.quantile(ages, 0.9)), "reached": float((ages < latest).mean()), "latest": latest,
-            "earliest": earliest, "rule": plan["person"].get("retire_at_wealth_rule", "either"),
-            "target": plan["person"]["retire_at_wealth"],
-            "measure": plan["person"].get("retire_at_wealth_measure", "total")}
+            "earliest": earliest, "rule": person.get("retire_at_wealth_rule", "either"),
+            "target": person["retire_at_wealth"], "measure": person.get("retire_at_wealth_measure", "total")}
 
 
 def retired_by_age(ages) -> pd.DataFrame:

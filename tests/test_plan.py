@@ -25,7 +25,7 @@ def test_example_plan_round_trips_through_toml_and_json():
     plan = default_plan()
     assert load_plan_text(plan_to_toml(plan), "plan.toml") == plan
     assert load_plan_text(plan_to_json(plan), "plan.json") == plan
-    assert json.loads(plan_to_json(plan))["schema_version"] == 4
+    assert json.loads(plan_to_json(plan))["schema_version"] == 5
     assert plan["assets"] == ["USLCAP3x", "ITT3x", "GOLDPM2x", "COMM", "GLSTOCK"]
     assert plan["outside"]["weights"] == {"USLCAP3x": 0.4, "ITT3x": 0.2, "GOLDPM2x": 0.2, "COMM": 0.2}
     assert plan["super"]["weights"] == {"GLSTOCK": 1.0}
@@ -380,7 +380,7 @@ def test_compared_strategies_share_one_start_and_old_single_rules_still_load(pro
     plan = normalize_plan(plan)
     assert plan["spending"]["compare"] == ["fixed", "guyton_klinger", "percent"]  # in a fixed order
     assert 'compare = ["fixed", "guyton_klinger", "percent"]' in plan_to_toml(plan)
-    assert "schema_version = 4" in plan_to_toml(plan) and "rule" not in plan["spending"]
+    assert "schema_version = 5" in plan_to_toml(plan) and "rule" not in plan["spending"]
     # Fixed spending compared with a market-responsive rule must start from the same percentage of wealth.
     with pytest.raises(PlanError, match="spending.retirement"):
         normalize_plan({**plan, "spending": {**plan["spending"], "compare": ["fixed", "vanguard"], "retirement": "same"}})
@@ -532,25 +532,80 @@ def test_mostly_zero_measures_report_share_and_median_among_affected():
     assert affected([]) == "–"
 
 
-def test_worker_count_honours_requests_and_limits_the_automatic_count(monkeypatch):
+def test_worker_count_honours_requests_and_follows_the_computers_load(monkeypatch):
     from financial_simulations.retirement import paths
 
+    load = {"now": 0.0}
     monkeypatch.delenv("FINANCIAL_SIMULATIONS_WORKERS", raising=False)
     monkeypatch.setattr(paths.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(paths, "processor_load", lambda: load["now"])
     monkeypatch.setattr(paths, "available_memory", lambda: 64 * 1024 ** 3)
-    assert paths.worker_count(1000) == (32 - paths.CPU_HEADROOM, None)
+    # Half of the threads other programs leave free (ADR 0073): all 32, then 20 of them, then none.
+    assert paths.worker_count(1000) == (16, None) and paths.most_workers() == 16
+    load["now"] = 0.375
+    assert paths.worker_count(1000) == (10, None)
+    load["now"] = 1.0
+    assert paths.worker_count(1000) == (1, None)
+    load["now"] = 0.0
     assert paths.worker_count(20) == (10, None)  # half the tasks
     assert paths.worker_count(4) == (1, None)  # starting workers would cost more than it saves
+    # A number chosen by hand is used whatever the load.
+    load["now"] = 1.0
     assert paths.worker_count(1000, 6) == (6, None) and paths.worker_count(3, 6) == (3, None)
     monkeypatch.setenv("FINANCIAL_SIMULATIONS_WORKERS", "5")
     assert paths.worker_count(1000) == (5, None)
     monkeypatch.delenv("FINANCIAL_SIMULATIONS_WORKERS")
+    load["now"] = 0.0
     # 5 GB available leaves room for (5 GB - 4 GB) / 200 MB = 5 workers, and the run says why.
     monkeypatch.setattr(paths, "available_memory", lambda: 5 * 1024 ** 3)
     workers, note = paths.worker_count(1000)
-    assert workers == 5 and "5 worker processes instead of 28" in note
+    assert workers == 5 and "5 worker processes instead of 16" in note
     monkeypatch.setattr(paths, "available_memory", lambda: None)
-    assert paths.worker_count(1000) == (28, None)
+    assert paths.worker_count(1000) == (16, None)
+
+
+def test_the_processors_load_is_the_share_of_time_not_idle(monkeypatch):
+    from financial_simulations.retirement import paths
+
+    assert 0 <= paths.processor_load() <= 1  # this computer, now
+    readings = iter([(1000, 5000), (1600, 5800)])
+    monkeypatch.setattr(paths, "_processor_times", lambda: next(readings))
+    monkeypatch.setattr(paths.time, "sleep", lambda seconds: None)
+    assert paths.processor_load() == pytest.approx(0.25)  # idle for 600 of 800
+    monkeypatch.setattr(paths, "_processor_times", lambda: None)
+    assert paths.processor_load() == 0  # not reported: taken as free
+
+
+def test_jobs_are_spread_over_at_most_the_workers_asked_for(monkeypatch):
+    """Never more jobs at once than workers, every result once, and nothing more is started when a run is given up."""
+    from concurrent.futures import Future
+    from financial_simulations.retirement import paths
+
+    started, running, most = [], [], [0]
+
+    class Pool:
+        def submit(self, task, *job):
+            future = Future()
+            started.append(job)
+            running.append(future)
+            most[0] = max(most[0], sum(not each.done() for each in running))
+            return future
+
+    def finish(futures, return_when):
+        futures = list(futures)
+        first = next(each for each in running if each in futures)
+        first.set_result(running.index(first))
+        return {first}, set(futures) - {first}
+
+    monkeypatch.setattr(paths, "_pool", lambda workers: Pool())
+    monkeypatch.setattr(paths, "wait", finish)
+    assert sorted(paths.spread(None, [(i,) for i in range(7)], 3)) == list(range(7))
+    assert started == [(i,) for i in range(7)] and most[0] == 3
+    started.clear(), running.clear()
+    results = paths.spread(None, [(i,) for i in range(7)], 3)
+    next(results)
+    results.close()  # the page was left, or the run stopped
+    assert len(started) == 4
 
 
 def test_strategy_comparison_measures_follow_their_definitions():

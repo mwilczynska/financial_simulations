@@ -83,6 +83,18 @@ CSS = f"""
   .tier .count {{ font-size: 0.8rem; color: {MUTED}; }}
   @media (max-width: 760px) {{ .tiers {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
 
+  /* A couple's stages: a column of figures for each, under its colour on the timeline. */
+  .stages {{ display: grid; grid-template-columns: repeat(var(--n), minmax(0, 36rem)); gap: 1.2rem; }}
+  .stage {{ border-top: 3px solid var(--c); padding-top: 0.55rem; }}
+  .stage .name {{ font-size: 1rem; font-weight: 600; color: {INK}; line-height: 1.25; }}
+  .stage .when {{ font-size: 0.85rem; color: {INK_SECONDARY}; margin-bottom: 0.45rem; }}
+  .stage .some {{ font-size: 0.8rem; color: {MUTED}; margin: -0.35rem 0 0.45rem; }}
+  .stage dl {{ display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.18rem 0.8rem; margin: 0; padding: 0;
+                font-size: 0.92rem; }}
+  .stage dt {{ color: {INK_SECONDARY}; font-weight: 400; }}
+  .stage dd {{ margin: 0; text-align: right; font-weight: 600; color: {INK}; font-variant-numeric: tabular-nums; }}
+  @media (max-width: 760px) {{ .stages {{ grid-template-columns: minmax(0, 1fr); }} }}
+
   .empty {{ text-align: center; padding: 3.2rem 1rem 1.2rem; color: {INK_SECONDARY}; }}
   .empty b {{ display: block; font-size: 1.2rem; color: {INK}; margin-bottom: 0.3rem; }}
   .status {{ font-size: 0.8rem; color: {INK_SECONDARY}; text-align: right; line-height: 1.25; }}

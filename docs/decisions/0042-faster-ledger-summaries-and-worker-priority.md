@@ -2,7 +2,8 @@
 
 Date: 2026-11-02.
 
-Status: accepted; implemented and tested.
+Status: accepted; implemented and tested. The automatic worker count was replaced by
+[ADR 0073](0073-choose-workers-by-load-and-cheaper-sales.md) on 24 December 2026; the priority and the memory limit stay.
 
 ## Context
 

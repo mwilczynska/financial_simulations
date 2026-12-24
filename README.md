@@ -15,7 +15,7 @@ It runs locally in your browser. Your plan and results never leave your machine.
 
 > [!NOTE]
 > This is a research tool, not financial advice. The screenshots use an invented plan: a 30-year-old on
-> $180,000 with a $600,000 home loan who retires at 60.
+> $180,000 with a $600,000 home loan who retires at 60. The couple is invented too.
 
 ## What it answers
 
@@ -24,6 +24,8 @@ It runs locally in your browser. Your plan and results never leave your machine.
 - **Which portfolio?** Compare up to six portfolios on the same simulated markets, with everything else unchanged.
 - **When can I retire?** Set a wealth target and see the age at which each simulated future reaches it, either in
   place of a planned age or only once that age is reached as well.
+- **What if one of us stops work first?** Plan for one person or a couple, with each person's own pay, super, investments,
+  tax and retirement age, and see what the household lives on while one still works.
 - **What happens in a bad market?** Open any single path and follow each account, tax bill and transfer.
 - **What does my portfolio do?** See its history since 1970 and the range of simulated returns.
 
@@ -37,6 +39,8 @@ It runs locally in your browser. Your plan and results never leave your machine.
 | **Paths.** Open any one future: its wealth at each milestone, spending, tax, Age Pension and any shortfall. | **One path in full.** What markets did, what each account held, and the money in and out each year, on one date axis. |
 | [![Outcomes page, Money in and out tab](docs/images/outcomes-flows.png)](docs/images/outcomes-flows.png) | [![Compare page](docs/images/compare.png)](docs/images/compare.png) |
 | **Money in and out.** The typical year across all paths: pay, returns, spending, tax and home costs. | **Compare.** Every ticked strategy on the same market paths, so the differences come from the strategy alone. |
+| [![Plan page for a couple](docs/images/couple-plan.png)](docs/images/couple-plan.png) | [![Outcomes page for a couple](docs/images/couple.png)](docs/images/couple.png) |
+| **A couple's plan.** The two people side by side: their own age, pay, super and retirement rule. | **A couple's stages.** When each person stops work, reaches super and turns 67, and what the household spends and earns in each stage. |
 | [![Markets page](docs/images/markets.png)](docs/images/markets.png) | [![Method page](docs/images/method.png)](docs/images/method.png) |
 | **Markets.** Each portfolio's mix, historical growth, volatility and drawdowns. | **Method.** The model's equations, rules and assumptions, filled in with the figures of your own run. |
 
@@ -70,7 +74,8 @@ Returns stay daily throughout. Monthly and annual figures are summaries of daily
 | **Income tax** | Resident rates and offsets, Medicare levy and surcharge, PAYG withholding, the annual assessment |
 | **Super** | Super guarantee, salary sacrifice, contribution caps, fund tax, Division 296, access dates, account-based pensions and minimum drawdowns |
 | **Investments outside super** | Individual parcels, capital gains tax, distributions, annual rebalancing, a cash buffer |
-| **Age Pension** | Income and assets tests, deeming, Work Bonus, SAPTO |
+| **Age Pension** | Income and assets tests, deeming, Work Bonus, SAPTO, at the single or the couple rates |
+| **Couples** | Two people with their own tax returns, super and portfolios plus a joint one; different retirement dates and spending in between; family Medicare rules and combined Age Pension tests |
 | **Property** | Your home and its running costs, a home loan with extra repayments, an investment property with rent and its own loan |
 | **Spending** | Fixed buying power, Guyton–Klinger guardrails, Vanguard ceiling and floor, percentage of wealth, with an optional minimum and maximum |
 
@@ -80,7 +85,8 @@ marked as enacted, projected or assumed.
 
 ## Limitations
 
-- **One person.** Couples are planned, not built.
+- **A couple stays together.** Both people live to the end of every simulated future. What changes when one of them dies
+  is not modelled yet.
 - **US-dollar returns stand in for Australian-dollar returns.** Exchange rates and Australian distribution
   components such as franking are not modelled yet.
 - **Downloaded tickers are vendor data.** Any ASX or US-listed ticker can be added (`VAS.AX`, `SPY.US`) with

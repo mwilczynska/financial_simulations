@@ -215,6 +215,56 @@ id = "ato-ecpi"
 title = "Exempt current pension income (ATO)"
 url = "https://www.ato.gov.au/individuals-and-families/super-for-individuals-and-families/self-managed-super-funds-smsf/smsf-administration-and-reporting/exempt-current-pension-income"
 
+# Couples (ADR 0071). The Act and Regulations were read directly on 24 December 2026. Services Australia, DSS, DVA and
+# ATO pages refused automated reading that day, so those figures come from the pages marked ``secondary`` and from search
+# excerpts of the official ones; every total and cut-off was reproduced by arithmetic (docs/rules/au-2026-27.md).
+
+[[sources]]
+id = "act-medicare-levy"
+title = "Medicare Levy Act 1986, compilation No. 53, 1 July 2026: ss 3, 7, 8 and 8D"
+url = "https://www.legislation.gov.au/C2004A03351/2026-07-01/2026-07-01/text/original/epub/OEBPS/document_1/document_1.html"
+page_updated = "2026-07-01"
+
+[[sources]]
+id = "reg-itaa36-2025"
+title = "Income Tax Assessment (1936 Act) Regulations 2025 (F2025L01060), ss 9 to 12: tax rebate for low income aged persons and pensioners"
+url = "https://www.legislation.gov.au/F2025L01060/asmade/2025-09-09/text/original/epub/OEBPS/document_1/document_1.html"
+page_updated = "2025-09-09"
+
+[[sources]]
+id = "superguide-age-pension-rates"
+secondary = true
+title = "Age Pension rates from 20 September 2026 (SuperGuide), couple each and combined"
+url = "https://www.superguide.com.au/in-retirement/age-pension-rates"
+page_updated = "2026-09-20"
+
+[[sources]]
+id = "superguide-assets-test"
+secondary = true
+title = "Age Pension asset test thresholds (SuperGuide), couple combined; a partner under pension age"
+url = "https://www.superguide.com.au/accessing-superannuation/age-pension-asset-test-thresholds"
+page_updated = "2026-11-16"
+
+[[sources]]
+id = "superguide-income-test"
+secondary = true
+title = "Age Pension income test thresholds (SuperGuide), couple combined"
+url = "https://www.superguide.com.au/retirement-planning/age-pension-income-test-thresholds"
+page_updated = "2026-11-16"
+
+[[sources]]
+id = "cfs-changes-2026-27"
+secondary = true
+title = "Key pension, income and tax changes for FY 2026-27 (Colonial First State)"
+url = "https://www.cfs.com.au/insights/pension-changes-1-july-2026"
+page_updated = "2026-07-06"
+
+[[sources]]
+id = "dva-rates-couple-2026-09-20"
+title = "Income Support Payment Rates 20 September 2026 (DVA CLIK), partnered pension supplement components; read as a search excerpt"
+url = "https://clik.dva.gov.au/node/86936"
+page_updated = "2026-10-29"
+
 # ---------------------------------------------------------------- personal income tax
 
 [parameters.resident_tax_thresholds]
@@ -444,3 +494,42 @@ units = "AUD of financial assets; annual rates"
 status = "published_indexed"
 source = "dss-guide-deeming"
 note = "Single pensioner: 1.75% on the first $66,800 and 3.75% above, from 20 September 2026. Financial assets include cash, listed investments, account-based pensions and, from Age Pension age, superannuation in accumulation."
+
+# ---------------------------------------------------------------- couples (living together, no dependants)
+# Used only for a plan with a partner (docs/methodology/couples.md). Everything not listed here applies to each person
+# as it does to a single person.
+
+[parameters.couple_age_pension_rate]
+value = { basic = 855.90, supplement = 66.50, supplement_taxable = 25.30, energy = 10.60 }
+units = "AUD a fortnight; each member of a couple"
+status = "published_indexed"
+source = "superguide-age-pension-rates"
+note = "From 20 September 2026: $933.00 each, $1,866.00 combined. The basic amount of the supplement ($25.30) is the taxable part (dva-rates-couple-2026-09-20). When only one member is of Age Pension age that member is paid at this rate, on the couple's combined assets and income."
+
+[parameters.couple_age_pension_limits]
+value = { homeowner = 499000, non_homeowner = 766000, free_area = 396, deeming_threshold = 110600 }
+units = "AUD for the couple together; the free area is a fortnight"
+status = "published_indexed"
+source = "superguide-assets-test"
+note = "From 1 July 2026. The tapers are the single person's shared by two: $3 a fortnight per $1,000 and 50c per dollar for the couple, half to each. They reproduce the published cut-offs from 20 September 2026: $1,121,000 (homeowners) and $1,388,000 of assets, $4,128.00 a fortnight of income (superguide-income-test). Deeming threshold for a couple with at least one pensioner: cfs-changes-2026-27."
+
+[parameters.couple_sapto]
+value = { maximum = 1602, taper = 0.125, rebate_maximum = 445, second_rate_from = 37000, rebate_reduction = 0.015, transfer_from = 6000, transfer_rate = 0.15 }
+units = "AUD a year of rebate income; each member of a couple"
+status = "enacted"
+source = "reg-itaa36-2025"
+note = "s 9: the shading-out threshold is worked out from the year's tax rates (tax-free threshold + (445 + base) / first rate, rounded up; a second formula applies above $37,000). It gives $31,847 and a $44,663 cut-out for 2026-27, as cfs-changes-2026-27 publishes. Entitlement is tested on half the couple's combined rebate income, the amount on each person's own; s 12 passes an unused amount to the other."
+
+[parameters.medicare_family_threshold]
+value = { ordinary = 47238, sapto = 61623, shade_rate = 0.08 }
+units = "AUD of the couple's combined taxable income"
+status = "assumption"
+source = "act-medicare-levy"
+note = "s 8, no children, as compiled at 1 July 2026: the 2025-26 amounts, the latest set. No levy up to the threshold; above it the levy falls by 2% of the threshold less 8% of the excess, shared between the two by taxable income."
+
+[parameters.mls_family_thresholds]
+value = [210000, 246000, 328000]
+units = "AUD of the couple's combined income for MLS purposes"
+status = "published_indexed"
+source = "ato-mls"
+note = "Twice the single thresholds. A person whose own income is at or below the Medicare low-income threshold pays no surcharge (act-medicare-levy s 8D(3)). Both members need hospital cover for either to be free of it."

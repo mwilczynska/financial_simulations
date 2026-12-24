@@ -253,7 +253,8 @@ Tax:
   settings apply to the whole run. Rebate income and Division 293 income do not add back a rental loss.
 - **Age Pension:** current net rent is used, not the Services Australia annual estimate. A rental loss does not offset
   other income.
-- **Ownership:** one property and one owner. No joint ownership. The only change of use is one move-in (ADR 0055):
+- **Ownership:** one property, owned by one person or by a couple in entered shares, which split its rent, interest,
+  costs and losses between their tax returns ([couples](couples.md)). The only change of use is one move-in (ADR 0055):
   no moving out, and no CGT main-residence apportionment.
 
 ## References

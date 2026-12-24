@@ -1,7 +1,7 @@
-"""Age Pension for one single person at normal (not transitional) rates.
+"""Age Pension for a single person, or for a couple living together, at normal (not transitional) rates.
 
-Scope: a single Australian resident of at least 10 years, from Age Pension
-age. The fortnightly rate is the maximum rate less the larger of the assets
+Scope: Australian residents of at least 10 years, from Age Pension age. The
+single fortnightly rate is the maximum rate less the larger of the assets
 test and income test reductions (Services Australia; DSS Social Security
 Guide):
 
@@ -23,7 +23,13 @@ pension supplement, as a share of the maximum rate. A part pension is split in
 the same proportion, which is an approximation: the law reduces the
 components in a set order.
 
-Not modelled: couples, transitional rates, Rent Assistance, the pension
+**A couple** (``couple_rate``) is tested on combined assets and income. Each
+member of Age Pension age is paid the partnered maximum less half of the
+couple's reduction, whether or not the other is old enough to be paid. A
+partner under Age Pension age brings their income and assets to the test, but
+not super still in accumulation; the caller leaves that out.
+
+Not modelled: couples separated by illness, transitional rates, Rent Assistance, the pension
 loans and home equity schemes, the minimum pension supplement payable to part
 pensioners in some cases, gifting and deprivation, and granny-flat interests.
 """
@@ -36,11 +42,11 @@ from financial_simulations.rules.au.parameters import RuleSet
 FORTNIGHTS = 26
 
 
-def deemed_income(financial_assets: float, rules: RuleSet) -> float:
-    """Annual deemed income on financial assets (single)."""
+def deemed_income(financial_assets: float, rules: RuleSet, *, couple: bool = False) -> float:
+    """Annual deemed income on financial assets: a single person's, or a couple's together."""
     deeming = rules["deeming"]
     value = max(0.0, financial_assets)
-    lower = min(value, deeming["threshold"])
+    lower = min(value, rules["couple_age_pension_limits"]["deeming_threshold"] if couple else deeming["threshold"])
     return lower * deeming["lower_rate"] + (value - lower) * deeming["upper_rate"]
 
 
@@ -63,8 +69,9 @@ class PensionRate:
         return "assets" if self.assets_reduction > self.income_reduction else "income"
 
 
-def maximum_rate(rules: RuleSet) -> float:
-    rate = rules["age_pension_rate"]
+def maximum_rate(rules: RuleSet, *, couple: bool = False) -> float:
+    """The maximum fortnightly rate: a single person's, or each member of a couple's."""
+    rate = rules["couple_age_pension_rate" if couple else "age_pension_rate"]
     return rate["basic"] + rate["supplement"] + rate["energy"]
 
 
@@ -79,6 +86,27 @@ def fortnightly_rate(assets: float, financial_assets: float, employment_income: 
     assets_reduction = max(0.0, assets - limit) / 1000 * assets_test["taper_per_1000"]
     income = deemed_income(financial_assets, rules) / FORTNIGHTS + max(0.0, employment_income) + max(0.0, other_income)
     income_reduction = max(0.0, income - income_test["free_area"]) * income_test["taper"]
+    amount = max(0.0, maximum - max(assets_reduction, income_reduction))
+    taxable_share = (rate["basic"] + rate["supplement_taxable"]) / maximum
+    return PensionRate(amount, amount * taxable_share, maximum, assets_reduction, income_reduction, assets, income)
+
+
+def couple_rate(assets: float, financial_assets: float, employment_income: float, rules: RuleSet, *,
+                homeowner: bool = True, other_income: float = 0.0) -> PensionRate:
+    """The fortnightly Age Pension of **each** member of a couple who is of Age Pension age.
+
+    Every argument is the couple's combined amount: assessable ``assets``, ``financial_assets`` to deem, the
+    fortnight's ``employment_income`` (after the Work Bonus of whoever has one) and ``other_income``. Each member's
+    reduction is half of the couple's: $1.50 a fortnight per $1,000 over the assets limit, or 25 cents per dollar over
+    the income free area. The amounts returned are one member's; the assessed assets and income are the couple's.
+    """
+    rate, limits = rules["couple_age_pension_rate"], rules["couple_age_pension_limits"]
+    maximum = maximum_rate(rules, couple=True)
+    limit = limits["homeowner" if homeowner else "non_homeowner"]
+    assets_reduction = max(0.0, assets - limit) / 1000 * rules["age_pension_assets_test"]["taper_per_1000"] / 2
+    income = (deemed_income(financial_assets, rules, couple=True) / FORTNIGHTS + max(0.0, employment_income)
+              + max(0.0, other_income))
+    income_reduction = max(0.0, income - limits["free_area"]) * rules["age_pension_income_test"]["taper"] / 2
     amount = max(0.0, maximum - max(assets_reduction, income_reduction))
     taxable_share = (rate["basic"] + rate["supplement_taxable"]) / maximum
     return PensionRate(amount, amount * taxable_share, maximum, assets_reduction, income_reduction, assets, income)

@@ -76,6 +76,11 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0068](0068-blank-test-pictures-and-fewer-whole-runs.md) | 2026-12-06 | Accepted; implemented and tested | Tests write blank report pictures and lay out the first of each name; three app tests and two plan tests merged, and repeated runs and ledger re-runs dropped where the same code is tested elsewhere |
 | [0069](0069-retirement-age-distribution-view.md) | 2026-12-06 | Accepted; implemented and tested; extends 0063 | The *When you retire* card switches between the share retired by each age and a histogram of retirement ages whose bars split the paths at the target on turning the earliest age and those short of it at the latest; the plot draws both |
 
+| [0070](0070-a-couple-in-one-ledger.md) | 2026-12-24 | Accepted; implemented and tested | A plan for two people in the same ledger: a list of people and of outside portfolios (each person's and a joint one), one cash account, savings to whoever brought them in, sales in proportion, three spending amounts and a retirement rule each |
+| [0071](0071-couple-tax-and-age-pension.md) | 2026-12-24 | Accepted; implemented and tested; extends 0027 | The rules that look at both people: the seniors offset with its transfer, the family Medicare levy reduction and surcharge, and one Age Pension test paid half to each, with a partner under 67 |
+| [0072](0072-couple-results-in-stages.md) | 2026-12-24 | Accepted; implemented and tested | A couple's results: the household in stages (both working, one retired, both retired) on a timeline with each person, a tab with each person's own figures, and wealth by account or by person |
+| [0073](0073-choose-workers-by-load-and-cheaper-sales.md) | 2026-12-24 | Accepted; implemented and tested; replaces the automatic worker count of 0042 | Runs use half of the processor threads other programs leave free, hand out one job per worker at a time, and sell parcels with less overhead and the same numbers |
+
 ## When to write a record
 
 Record choices that materially affect interpretation, accounting, data selection, model structure, calibration, calendar handling, sampling, Australian rules or reproducibility. Routine edits do not need their own record.

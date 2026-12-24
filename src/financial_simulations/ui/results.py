@@ -4,13 +4,17 @@ plan-in-brief text."""
 from datetime import date
 from functools import cached_property
 
+import pandas as pd
 import streamlit as st
 
-from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones
+from financial_simulations.retirement.couples import PEOPLE, named, own
+from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones, path_retirement
 from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes,
                                                        retirement_ages, state_shares, yearly_states)
-from financial_simulations.retirement.plan import retirement_window
+from financial_simulations.retirement.plan import (called_whose, has_target, holders, is_are, is_couple, people_names,
+                                                   retirement_window)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
+from financial_simulations.rules.au.age_pension import maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.superannuation import access_date, age_on, birthday
 from financial_simulations.ui.state import key, sticky_choice
@@ -27,9 +31,13 @@ class Derived:
     def __init__(self, run):
         self.run = run  # held, so ``id(run)`` stays this result's own while its tables are kept
         daily = run.result.daily
-        self.born = date.fromisoformat(run.plan["person"]["date_of_birth"])
+        self.couple = is_couple(run.plan)
+        self.births = [date.fromisoformat(holder["person"]["date_of_birth"]) for holder in holders(run.plan)]
+        self.born = self.births[0]
         self.start, self.end = daily.index[0].date(), daily.index[-1].date()
-        self.end_age = age_on(self.born, self.end)
+        self.end_ages = [age_on(born, self.end) for born in self.births]
+        # The age the horizon is judged by: the younger person's, who has the longest still to live.
+        self.end_age = min(self.end_ages)
         self.start_wealth = float(daily["total"].iloc[0])
 
     @cached_property
@@ -64,11 +72,51 @@ class Derived:
 
     @cached_property
     def retirement(self):
-        return retirement_ages(self.run.plan, self.run.retirement_paths)
+        """When the paths retired, for one person's wealth target; ``retirements`` has a couple's."""
+        return None if self.couple else retirement_ages(self.run.plan, self.run.retirement_paths)
+
+    @cached_property
+    def retirements(self):
+        """``{name: when the paths retired}`` for each person who retires at a wealth target."""
+        found = {name: retirement_ages(self.run.plan, self.run.retirement_paths, who)
+                 for who, name in zip(PEOPLE, people_names(self.run.plan))}
+        return {name: summary for name, summary in found.items() if summary is not None}
 
     @cached_property
     def pension_from(self):
-        return birthday(self.born.isoformat(), load_ruleset("2026-27")["age_pension_age"])
+        """The first day anyone is of Age Pension age."""
+        return min(birthday(born.isoformat(), load_ruleset("2026-27")["age_pension_age"]) for born in self.births)
+
+    @cached_property
+    def all_access(self):
+        """For a couple, the day on which both could reach super, by outcome row: it follows each path's retirements."""
+        rules, latest = load_ruleset("2026-27"), None
+        for who, born in zip(PEOPLE, self.births):
+            retired = self.outcomes[own("Retirement date", who)]
+            days = retired.map({day: pd.Timestamp(access_date(born, rules, date.fromisoformat(day))) for day in retired.unique()})
+            latest = days if latest is None else latest.where(latest >= days, days)
+        return latest
+
+    @cached_property
+    def pension_limits(self) -> tuple:
+        """(assets for a full Age Pension, assets at which a part pension ends) this year, as Markdown for this household."""
+        rules, owner = load_ruleset("2026-27"), self.run.plan["person"]["homeowner"]
+        kind = "homeowner" if owner else "non_homeowner"
+        limit = rules["couple_age_pension_limits"][kind] if self.couple else rules["age_pension_assets_test"][kind]
+        most = maximum_rate(rules, couple=self.couple) * (2 if self.couple else 1)
+        cut_off = round(limit + most / rules["age_pension_assets_test"]["taper_per_1000"] * 1000, -3)
+        who = ("a couple who own their home" if owner else "a couple who rent") if self.couple else (
+            "a homeowner" if owner else "someone who rents")
+        return f"\\${limit:,.0f} for {who}", f"\\${cut_off:,.0f}"
+
+    def ages_at_end(self) -> str:
+        """The household's ages at the horizon: "age 93", or "Alex is 103 and Sam is 101"."""
+        if not self.couple:
+            return f"age {self.end_age}"
+        return " and ".join(f"{is_are(name)} {age}" for name, age in zip(people_names(self.run.plan), self.end_ages))
+
+    def named(self, column: str) -> str:
+        return named(self.run.plan, column)
 
 
 def derived(run):
@@ -81,9 +129,9 @@ def derived(run):
 
 def path_marks(run, d, result):
     """The life-event markers for one path: its own retirement date when a wealth target set it (ADR 0063)."""
-    if d.retirement is None or result.retirement_date is None:
+    if not has_target(run.plan) or result.retirement_date is None:
         return d.marks
-    return milestones(run.plan, d.start, d.end, result.retirement_date)
+    return milestones(run.plan, d.start, d.end, path_retirement(run.plan, result))
 
 
 def no_results(title):
@@ -123,19 +171,14 @@ def header(run, title, subtitle, strategies=True):
     return run
 
 
-def strategy_text(plan):
-    """A plain statement of how retirement spending is set and paid."""
-    spending, person = plan["spending"], plan["person"]
-    born = date.fromisoformat(person["date_of_birth"])
-    earliest, latest = retirement_window(plan)
-    retire = birthday(born.isoformat(), latest)
-    access = access_date(born.isoformat(), load_ruleset("2026-27"), retire)
-    cpi = plan["assumptions"]["cpi_annual"]
-    real = spending["real_change"]
+def spending_words(plan, date_words) -> tuple:
+    """(how retirement spending starts, how the strategy then changes it, its limits), as Markdown."""
+    spending = plan["spending"]
+    cpi, real = plan["assumptions"]["cpi_annual"], spending["real_change"]
     growth = f"rising with inflation at {cpi:.1%}" + (f" and {real:+.1%} a year in real terms" if real else "")
     start = {"same": f"the same level as now, **\\${spending['annual']:,.0f} a year**",
              "amount": f"**\\${spending['retirement_annual']:,.0f} a year**",
-             "percent": f"**{spending['retirement_percent']:.1%} of your total wealth** on your retirement date"}[spending["retirement"]]
+             "percent": f"**{spending['retirement_percent']:.1%} of your total wealth** on {date_words}"}[spending["retirement"]]
     rule = spending["rule"]
     if rule == "fixed":
         how = f"Then it keeps the same buying power, {growth} each 1 July, whatever markets do."
@@ -155,6 +198,43 @@ def strategy_text(plan):
         bounds.append(f"never below \\${spending['minimum']:,.0f}")
     if rule != "fixed" and spending["maximum"]:
         bounds.append(f"never above \\${spending['maximum']:,.0f}")
+    return start, how, (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")
+
+
+def couple_strategy_text(plan):
+    """``strategy_text`` for a couple: when each retires, the three spending amounts and where the money comes from."""
+    from financial_simulations.ui.people import stage_dates_text
+
+    spending, rules = plan["spending"], load_ruleset("2026-27")
+    start, how, bounds = spending_words(plan, "the day the second of you retires")
+    between = (f"\\${spending['one_retired_annual']:,.0f} a year" if spending["one_retired"] == "amount" else "the same as now")
+    supers = []
+    for holder, name in zip(holders(plan), people_names(plan)):
+        born = holder["person"]["date_of_birth"]
+        access = access_date(born, rules, birthday(born, retirement_window(holder)[1]))
+        pension = int(holder["pension"]["start_age"])
+        supers.append(f"{called_whose(name)} from {access:%d %B %Y}"
+                      + (f" (as a pension from {max(birthday(born, pension), access):%d %B %Y})" if pension else ""))
+    both = sum(holder["employment"]["annual_salary"] > 0 for holder in holders(plan)) == 2
+    return (f"{stage_dates_text(plan)}\n\n**Spending** is \\${spending['annual']:,.0f} a year now"
+            + (f", {between} while one of you still works," if both else "")
+            + f" and, once you have both retired, starts at {start}. {how}{bounds}"
+            + "\n\n**Where it comes from:** pay and cash first, then your outside investments (every portfolio in proportion to "
+              "its size, selling the holdings with the smallest taxable gain first, with capital gains tax), then super: "
+            + ", and ".join(supers) + ". Dates are for the latest retirement ages. From 67 the means-tested Age Pension adds "
+              "income to each of you when what you hold together is low enough.")
+
+
+def strategy_text(plan):
+    """A plain statement of how retirement spending is set and paid."""
+    if is_couple(plan):
+        return couple_strategy_text(plan)
+    person = plan["person"]
+    born = date.fromisoformat(person["date_of_birth"])
+    earliest, latest = retirement_window(plan)
+    retire = birthday(born.isoformat(), latest)
+    access = access_date(born.isoformat(), load_ruleset("2026-27"), retire)
+    start, how, bounds = spending_words(plan, "your retirement date")
     pension = int(plan["pension"]["start_age"])
     when = f"You retire on {retire:%d %B %Y} (age {latest})."
     if person.get("retire_at_wealth"):
@@ -167,8 +247,7 @@ def strategy_text(plan):
                 + f", and on {retire:%d %B %Y} (age {latest}) at the latest. Each market path has its "
                 "own retirement date; the dates below are for retiring at the latest age.")
     return (f"{when} Retirement spending starts at {start}. {how}"
-            + (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")
-            + f"\n\n**Where it comes from:** cash first, then your outside investments (selling the holdings with the "
+            + bounds + f"\n\n**Where it comes from:** cash first, then your outside investments (selling the holdings with the "
             f"smallest taxable gain first, with capital gains tax), then super from {access:%d %B %Y}"
             + (f", with your super moved into an account-based pension on "
                f"{max(birthday(born.isoformat(), pension), access):%d %B %Y} paying at least the legal minimum"

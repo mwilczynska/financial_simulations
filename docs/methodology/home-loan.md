@@ -171,8 +171,10 @@ different `extra_share` values compares the two.
   instalment is a few dollars smaller or larger. The `years` input only sets `P`.
 - **Redraw.** It pays only spending and tax. There is no offset account, interest-only period, refinancing or
   repayment holiday.
-- **Not modelled:** paying the loan off from super at retirement; a home value, sale or downsizing; rent; a loan
-  shared by a couple; debt recycling or deductible investment debt.
+- **A couple's loan** is the household's: it is paid from shared cash and belongs to neither person's own figures
+  ([couples](couples.md)).
+- **Not modelled:** paying the loan off from super at retirement; a sale or downsizing; debt recycling or deductible
+  investment debt.
 - **Comparing settings.** `extra_share` settings are compared only by running the plan more than once. Option C in
   ADR 0052 would compare them on shared paths.
 

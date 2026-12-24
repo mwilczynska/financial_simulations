@@ -7,6 +7,11 @@ Implemented 2026-10-29 in
 [ADR 0027](../decisions/0027-age-pension-and-sapto.md). Parameters and their
 sources are in the [2026-27 rule register](../rules/au-2026-27.md#age-pension-single-normal-rates).
 
+This page is about one person. A couple's rates, combined tests and shared
+seniors offset are in [couples](couples.md#age-pension)
+([ADR 0071](../decisions/0071-couple-tax-and-age-pension.md)); the Work Bonus,
+tax treatment and simplifications below apply to them too.
+
 ## Purpose
 
 From Age Pension age (67) two rules change a retiree's cash flow:
@@ -43,7 +48,7 @@ ATO pages read on 2026-10-29):
 
 **Not modelled:**
 
-- couples;
+- couples separated by illness, who are paid the single rate;
 - Rent Assistance;
 - transitional rates;
 - grandfathered income streams;
@@ -205,8 +210,10 @@ no unsupported paths.
 
 ## Limitations
 
-- Single only; the planner's couple scope will need the couple rates,
-  combined tests and SAPTO transfer.
+- SAPTO's thresholds here are the 2025-26 ones. The regulation's formula gives
+  higher ones for 2026-27 (a full offset to $36,034 instead of $34,919), so a
+  single person in that range is assessed up to about $139 a year too much
+  ([ADR 0071](../decisions/0071-couple-tax-and-age-pension.md)).
 - Daily revaluation of assets, as described above.
 - 2026-27 values apply from 1 July, although rates for 1 July to 19
   September 2026 were lower (by under 3%).

@@ -1,7 +1,9 @@
 """Australian resident individual income tax for one full income year.
 
-Scope: full-year resident, single, no dependants, entitled to the full
-tax-free threshold. A person eligible for the seniors and pensioners tax
+Scope: full-year resident, no dependants, entitled to the full tax-free
+threshold: a single person (``assess``) or the two members of a couple living
+together (``assess_couple``, which adds the couple's seniors offset and the
+family Medicare rules). A person eligible for the seniors and pensioners tax
 offset (``sapto_eligible``) gets SAPTO on rebate income and the higher senior
 Medicare levy low-income thresholds. Unsupported situations (foreign tax
 beyond the $1,000 no-calculation limit) raise ``UnsupportedRule`` rather than
@@ -68,6 +70,18 @@ class CapitalGainEvent:
     @property
     def discount_eligible(self) -> bool:
         return self.category != "post_reform" and self.amount > 0 and held_twelve_months(self.acquired, self.event)
+
+
+def checked_event(acquired: date, event: date, amount: float, category: str) -> CapitalGainEvent:
+    """A ``CapitalGainEvent`` whose dates and category the caller has already checked, made without repeating the checks.
+
+    The ledger makes tens of thousands of them in a run, from its own parcels and days (ADR 0073).
+    """
+    if not -1e300 < amount < 1e300:
+        raise ValueError("Capital gain must be a finite number.")
+    made = object.__new__(CapitalGainEvent)
+    made.__dict__.update(acquired=acquired, event=event, amount=float(amount), category=category)
+    return made
 
 
 def quarter_number(day) -> int:
@@ -178,11 +192,14 @@ def net_capital_gain(events, losses_brought_forward, discount, *, with_minimum_t
     post-reform gains remaining after losses (the minimum tax capital gain,
     before gifts).
     """
-    gains = [e for e in events if e.amount > 0]
     losses = -sum(e.amount for e in events if e.amount < 0) + losses_brought_forward
     # (category, discount eligible) in loss order; a year has either standard or reform categories, not both.
     order = [("deferred", False), ("deferred", True), ("post_reform", False), ("standard", False), ("standard", True)]
-    pools = [sum(e.amount for e in gains if (e.category, e.discount_eligible) == key) for key in order]
+    gains = {key: [] for key in order}
+    for e in events:
+        if e.amount > 0:
+            gains[e.category, e.discount_eligible].append(e.amount)
+    pools = [sum(gains[key]) for key in order]
     for i, pool in enumerate(pools):
         used = min(losses, pool)
         pools[i], losses = pool - used, losses - used
@@ -246,17 +263,35 @@ def medicare_levy_surcharge(mls_income, surcharge_base, rules: RuleSet):
     return rate * surcharge_base
 
 
-def assess(year: IncomeYear, rules: RuleSet, *, last_day=None) -> TaxAssessment:
-    """Assess one resident income year. ``last_day`` bounds CGT event dates (defaults to year end)."""
+@dataclass(frozen=True)
+class _BeforeOffsets:
+    """One person's year worked through to income tax before offsets, for ``assess`` and ``assess_couple``."""
+
+    taxable: int
+    gain: float
+    losses_left: float
+    work_deduction: float
+    standard: float
+    assessable: float
+    deductions: float
+    basic: float
+    lito: float
+    wato: float
+    excess_offset: float
+    minimum_base: float
+    minimum_tax: float
+
+
+def _before_offsets(year: IncomeYear, rules: RuleSet) -> _BeforeOffsets:
     if year.foreign_tax_paid > 1000:
         raise UnsupportedRule("Foreign income tax offsets above the $1,000 no-calculation limit are not implemented.")
     reform = as_date(rules["cgt_reform_start"])
-    for event in year.capital_events:
-        if not rules.covers(event.event):
-            raise ValueError(f"CGT event {event.event} is outside the {rules.financial_year} income year.")
-        if (event.event >= reform) != (event.category != "standard"):
+    for day, category in dict.fromkeys((event.event, event.category) for event in year.capital_events):
+        if not rules.covers(day):
+            raise ValueError(f"CGT event {day} is outside the {rules.financial_year} income year.")
+        if (day >= reform) != (category != "standard"):
             raise ValueError("CGT events from 1 July 2027 must be deferred or post_reform; earlier events standard.")
-        if event.event >= reform and "minimum_capital_gains_rate" not in rules.parameters:
+        if day >= reform and "minimum_capital_gains_rate" not in rules.parameters:
             raise UnsupportedRule("This rule set has no minimum capital gains tax for post-reform events.")
     if year.franking_credits > 0 and year.franked_dividends <= 0:
         raise ValueError("Franking credits require franked dividends.")
@@ -276,8 +311,6 @@ def assess(year: IncomeYear, rules: RuleSet, *, last_day=None) -> TaxAssessment:
     if "wato" in rules.parameters and year.labour_income - work_deduction > rules["wato"]["net_labour_income_above"]:
         wato = float(rules["wato"]["amount"])
     excess_offset = rules["contributions_tax_rate"] * year.excess_concessional_contributions
-    foreign_offset = year.foreign_tax_paid
-    sapto = seniors_pensioners_offset(rebate_income(taxable, year), rules) if year.sapto_eligible else 0.0
     # Division 119: 30% of the minimum tax capital gain less the basic tax attributable to it
     # (tax with and without the gain), rounded down to whole dollars. It is extra income tax
     # before offsets, so the non-refundable offsets can reduce it (Treasury's 2026 explainer).
@@ -287,24 +320,148 @@ def assess(year: IncomeYear, rules: RuleSet, *, last_day=None) -> TaxAssessment:
         without = bracket_tax(max(0.0, taxable - minimum_base), rules["resident_tax_thresholds"], rules["resident_tax_rates"])
         # Round away floating-point noise below a cent before the statutory round-down.
         minimum_tax = max(0.0, floor(round(rules["minimum_capital_gains_rate"] * minimum_base - (basic - without), 6)))
+    return _BeforeOffsets(taxable, gain, losses_left, work_deduction, standard, assessable, deductions, basic, lito, wato,
+                          excess_offset, minimum_base, minimum_tax)
+
+
+def _income_for_surcharge(year: IncomeYear, taxable) -> float:
+    return taxable + year.reportable_fringe_benefits + year.reportable_employer_super + year.deductible_super_contributions
+
+
+def _assessment(year: IncomeYear, rules: RuleSet, before: _BeforeOffsets, sapto: float, levy: float,
+                surcharge: float) -> TaxAssessment:
+    """The assessment, given the offset and the Medicare amounts that depend on whether there is a partner."""
+    taxable, foreign_offset = before.taxable, year.foreign_tax_paid
+    lito, wato, excess_offset = before.lito, before.wato, before.excess_offset
     # SAPTO is non-refundable, like LITO: together they can reduce income tax to nil but not below.
-    gross = basic + minimum_tax
+    gross = before.basic + before.minimum_tax
     after_offsets = max(0.0, gross - lito - wato - sapto - excess_offset - foreign_offset)
-    # Entitlement to at least $1 of SAPTO gives the higher senior Medicare low-income thresholds.
-    levy = medicare_levy(taxable, rules, senior=sapto >= 1)
-    surcharge = 0.0
-    if not year.private_hospital_cover:
-        mls_income = taxable + year.reportable_fringe_benefits + year.reportable_employer_super + year.deductible_super_contributions
-        surcharge = medicare_levy_surcharge(mls_income, taxable + year.reportable_fringe_benefits, rules)
     division = rules["division_293"]
     income_293 = taxable + year.reportable_fringe_benefits
     div293 = division["rate"] * min(year.low_tax_contributions,
                                     max(0.0, income_293 + year.low_tax_contributions - division["threshold"]))
     net = after_offsets + levy + surcharge - year.franking_credits
-    return TaxAssessment(taxable, gain, losses_left, work_deduction, basic, min(lito, gross), min(wato, max(0.0, gross - lito)),
-                         excess_offset, foreign_offset, after_offsets, minimum_base, minimum_tax, levy, surcharge,
-                         year.franking_credits, net,
-                         div293, {"assessable_income": assessable, "deductions": deductions,
-                                  "standard_deduction_available": standard, "income_for_division_293": income_293,
+    return TaxAssessment(taxable, before.gain, before.losses_left, before.work_deduction, before.basic, min(lito, gross),
+                         min(wato, max(0.0, gross - lito)),
+                         excess_offset, foreign_offset, after_offsets, before.minimum_base, before.minimum_tax, levy,
+                         surcharge, year.franking_credits, net,
+                         div293, {"assessable_income": before.assessable, "deductions": before.deductions,
+                                  "standard_deduction_available": before.standard, "income_for_division_293": income_293,
                                   "rebate_income": rebate_income(taxable, year), "sapto_entitlement": sapto},
                          min(sapto, max(0.0, gross - lito - wato)))
+
+
+def assess(year: IncomeYear, rules: RuleSet, *, last_day=None) -> TaxAssessment:
+    """Assess one resident income year. ``last_day`` bounds CGT event dates (defaults to year end)."""
+    before = _before_offsets(year, rules)
+    taxable = before.taxable
+    sapto = seniors_pensioners_offset(rebate_income(taxable, year), rules) if year.sapto_eligible else 0.0
+    # Entitlement to at least $1 of SAPTO gives the higher senior Medicare low-income thresholds.
+    levy = medicare_levy(taxable, rules, senior=sapto >= 1)
+    surcharge = 0.0
+    if not year.private_hospital_cover:
+        surcharge = medicare_levy_surcharge(_income_for_surcharge(year, taxable), taxable + year.reportable_fringe_benefits,
+                                            rules)
+    return _assessment(year, rules, before, sapto, levy, surcharge)
+
+
+# ------------------------------------------------------------------ couples (docs/methodology/couples.md, ADR 0071)
+
+
+def seniors_threshold(base: float, rules: RuleSet) -> float:
+    """The rebate income above which a seniors and pensioners offset of ``base`` shades out (1936 Act Regulations
+    2025 s 9(4) to (8)): the income at which the year's first tax rate has used up the offset and the regulations'
+    low income amount, or, above $37,000, the same at the second rate. Rounded up to a whole dollar."""
+    rule, free = rules["couple_sapto"], rules["resident_tax_thresholds"][0]
+    first, second = rules["resident_tax_rates"][:2]
+    threshold = free + (rule["rebate_maximum"] + base) / first
+    if threshold > rule["second_rate_from"]:
+        combined = rule["rebate_reduction"] + second
+        threshold = (first * free + rule["rebate_maximum"] + base + rule["second_rate_from"] * (combined - first)) / combined
+    return float(ceil(round(threshold, 6)))
+
+
+def couple_seniors_offsets(rebates, taxables, taxes, eligible, rules: RuleSet) -> tuple[float, float]:
+    """Each member's seniors and pensioners offset (s 160AAAA; 1936 Act Regulations 2025 ss 9 to 12).
+
+    ``rebates`` and ``taxables`` are each person's rebate income and taxable income, ``taxes`` their income tax before
+    any offset, and ``eligible`` whether each is of Age Pension age. A person is entitled while half the couple's
+    combined rebate income is below the cut-out; the amount depends on their own rebate income. When both are
+    entitled, an amount one cannot use passes to the other, whose shading-out threshold is then worked out again on
+    the larger amount (s 12).
+    """
+    rule = rules["couple_sapto"]
+    base = float(rule["maximum"])
+    cut_out = ceil(round(base / rule["taper"] + seniors_threshold(base, rules), 6))
+    entitled = [who and sum(rebates) / 2 < cut_out for who in eligible]
+
+    def amount(limit, rebate):
+        over = max(0.0, rebate - seniors_threshold(limit, rules))
+        return float(max(0, ceil(round(limit - rule["taper"] * over, 6))))
+
+    offsets = [amount(base, rebate) if who else 0.0 for who, rebate in zip(entitled, rebates)]
+    if all(entitled):
+        for giver, taker in ((0, 1), (1, 0)):
+            excess = base - taxes[giver]
+            if excess <= 0 or offsets[taker] >= base:
+                continue
+            given = excess if taxables[giver] <= rule["transfer_from"] else max(
+                0.0, base - (taxables[giver] - rule["transfer_from"]) * rule["transfer_rate"])
+            if given > 0:
+                offsets[giver] = amount(base - excess, rebates[giver])
+                offsets[taker] = amount(base + given, rebates[taker])
+                break
+    return tuple(offsets)
+
+
+def family_medicare_levies(taxables, seniors, rules: RuleSet) -> tuple[float, float]:
+    """Each member's Medicare levy with the family reduction (Medicare Levy Act 1986 s 8, no children).
+
+    Nothing is payable while the couple's combined taxable income is at or below the family threshold, which is higher
+    for a person entitled to the seniors offset (``seniors``). Above it each levy falls by 2% of the threshold less 8%
+    of the excess, shared by taxable income when both would pay; what one cannot use reduces the other's levy.
+    """
+    family, income = rules["medicare_family_threshold"], sum(taxables)
+    own = [medicare_levy(taxable, rules, senior=senior) for taxable, senior in zip(taxables, seniors)]
+    reductions = []
+    for i, senior in enumerate(seniors):
+        threshold = family["sapto" if senior else "ordinary"]
+        if income <= threshold:
+            reductions.append(own[i])
+            continue
+        reduction = max(0.0, rules["medicare_levy_rate"] * threshold - family["shade_rate"] * (income - threshold))
+        reductions.append(reduction * taxables[i] / income if own[1 - i] > 0 else reduction)
+    return tuple(max(0.0, own[i] - reductions[i] - (max(0.0, reductions[1 - i] - own[1 - i]) if own[1 - i] > 0 else 0.0))
+                 for i in (0, 1))
+
+
+def family_surcharges(years, taxables, rules: RuleSet) -> tuple[float, float]:
+    """Each member's Medicare levy surcharge (Medicare Levy Act 1986 s 8D): the tier comes from the couple's combined
+    income for surcharge purposes, and a person whose own is at or below the low-income threshold pays none. A spouse
+    is a dependant for this purpose, so both need hospital cover for either to be free of it."""
+    if all(year.private_hospital_cover for year in years):
+        return 0.0, 0.0
+    incomes = [_income_for_surcharge(year, taxable) for year, taxable in zip(years, taxables)]
+    rate = 0.0
+    for threshold, tier in zip(rules["mls_family_thresholds"], rules["mls_rates"]):
+        if sum(incomes) > threshold:
+            rate = tier
+    return tuple(rate * (taxable + year.reportable_fringe_benefits) if income > rules["medicare_low_income_lower"] else 0.0
+                 for year, taxable, income in zip(years, taxables, incomes))
+
+
+def assess_couple(years, rules: RuleSet) -> tuple[TaxAssessment, TaxAssessment]:
+    """Assess both members of a couple who live together all year and have no dependants.
+
+    Income tax is worked out for each person alone; only the seniors offset, the Medicare levy reduction and the
+    surcharge look at the two together.
+    """
+    before = [_before_offsets(year, rules) for year in years]
+    taxables = [part.taxable for part in before]
+    offsets = couple_seniors_offsets([rebate_income(taxable, year) for taxable, year in zip(taxables, years)], taxables,
+                                     [part.basic + part.minimum_tax for part in before],
+                                     [year.sapto_eligible for year in years], rules)
+    levies = family_medicare_levies(taxables, [offset >= 1 for offset in offsets], rules)
+    surcharges = family_surcharges(years, taxables, rules)
+    return tuple(_assessment(year, rules, part, offset, levy, surcharge)
+                 for year, part, offset, levy, surcharge in zip(years, before, offsets, levies, surcharges))

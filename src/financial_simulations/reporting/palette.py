@@ -24,6 +24,8 @@ B_NAVY, B_BROWN, B_LIME, B_ROSE, TAUPE = "#1e3a8a", "#8f5a14", "#84cc16", "#f472
 
 # Outside super is blue and super is purple wherever accounts or portfolios appear; the two combined are navy.
 PORTFOLIO_COLOURS = {"Outside super": B_BLUE, "Inside super": B_PURPLE, "Combined": B_NAVY}
+# A couple can hold more than one outside mix or super mix: the later ones, in order, still read as blues and purples.
+OUTSIDE_SHADES, SUPER_SHADES = (B_BLUE, "#0d9f8a", "#60a5fa"), (B_PURPLE, "#d946ef")
 # Tickers, in the plan's order. They avoid the three portfolio colours, which share a chart with them.
 TICKER_COLOURS = (B_GREEN, B_PINK, B_ORANGE, B_CYAN, B_AMBER, B_RED, B_BROWN, B_LIME)
 # Bars that are not one of the named flows below (transfers between accounts), in drawing order.
@@ -37,11 +39,22 @@ PROPERTY_COLOUR, PROPERTY_LOAN_COLOUR = ("Investment property", B_CYAN), ("Inves
 # A former investment property you moved into stays in total wealth as your home: the property's brown flow hue.
 MOVED_HOME_COLOUR = ("Home you moved into", B_BROWN)
 
+# A couple's wealth by whose it is (ADR 0072). Four bands, as by account: eight owner-and-account bands cannot be told
+# apart, so the two views are switched instead.
+OWNER_COLOURS = {"cash": B_AMBER, "you": "#0891b2", "partner": "#c2410c", "joint": B_LIME}
+# One person's life on a timeline, in ``couples.PHASES`` order: pay is blue, living on outside money amber, super purple
+# and the Age Pension pink, as in the charts of money.
+PHASE_COLOURS = (B_BLUE, B_AMBER, B_PURPLE, B_PINK)
+# A couple's stages, by how many people bring home pay: two steps of the pay blue, then grey (``couples.STAGES``).
+STAGE_COLOURS = {"Both working": "#1d4ed8", "One working": "#60a5fa", "Before retirement": NEUTRAL, "One retired": "#60a5fa",
+                 "Both retired": NEUTRAL}
+
 # Money in and out, in stacking order. The four taxes are drawn as one "Tax" flow, and an investment property's rent,
 # costs, loan interest and value growth as one "Investment property" flow, and mortgage interest and the home's running
 # costs as one "Home" flow (``flows.fold_taxes``): sixteen hues cannot be told apart, and the yearly tables keep each
 # flow. Green, cyan, orange and amber are below 3:1 contrast on white, so the charts carry a legend and a table.
-FLOW_COLOURS = {"Take-home salary": B_BLUE, "Super contributions": B_PURPLE, "Investment returns": B_GREEN,
+FLOW_COLOURS = {"Take-home salary": B_BLUE, "Take-home salary: you": "#1d4ed8", "Take-home salary: partner": "#60a5fa",
+                "Super contributions": B_PURPLE, "Investment returns": B_GREEN,
                 "Interest on cash": B_CYAN, "Age Pension": B_PINK, "Spending": B_ORANGE, "Tax": B_RED,
                 "Home": B_AMBER, "Investment property": B_BROWN,
                 "Inflation": TAUPE}
@@ -51,6 +64,21 @@ NET_COLOUR, ADDED_COLOUR = INK, "#104281"
 def portfolio_line_colours(count):
     """Line colours for a chart's portfolios, in drawing order: combined, outside, inside, or the last two alone."""
     return (B_NAVY, B_BLUE, B_PURPLE) if count > 2 else (B_BLUE, B_PURPLE)
+
+
+def portfolio_palette(titles) -> dict:
+    """Each simulated portfolio's colour by its title (``analysis.mixes``) or its name on a chart of markets
+    (``path_markets.series_name``): outside super in blues, super in purples, the two combined navy."""
+    used, out = {"Outside": 0, "Inside": 0}, {}
+    for title in titles:
+        kind = title.split()[0]
+        if kind not in used:
+            out[title] = B_NAVY if kind == "Combined" else B_BLUE
+            continue
+        shades = OUTSIDE_SHADES if kind == "Outside" else SUPER_SHADES
+        out[title] = shades[used[kind] % len(shades)]
+        used[kind] += 1
+    return out
 
 
 # Path outcomes, from the best to the worst (``retirement.outcomes.TIERS``). Self-funded is a neutral grey so that

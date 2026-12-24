@@ -4,9 +4,11 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import PORTFOLIO_COLOURS
+from financial_simulations.reporting.palette import portfolio_palette
+from financial_simulations.retirement.analysis import COMBINED, mixes
+from financial_simulations.retirement.couples import PEOPLE
 from financial_simulations.retirement.flows import milestones
-from financial_simulations.retirement.plan import retirement_window
+from financial_simulations.retirement.plan import has_target, holders, is_couple, people_names, retirement_window
 from financial_simulations.retirement.strategy_results import (DEFAULT_FLOW, MEASURES, OUTFLOWS, STRATEGY_COLOURS,
                                                                STRATEGY_NAMES, available_flows, comparison_table,
                                                                portfolio_colours, portfolio_measures,
@@ -65,8 +67,32 @@ PORTFOLIO_WORDS = {
 def comparison_rows(runs, names, measures):
     """The statistics table as shown: one formatted column for each compared result."""
     table = comparison_table(runs, measures, {k: derived(run).outcomes for k, run in runs.items()})
-    return pd.DataFrame({"Measure": table["Measure"],
+    named = derived(next(iter(runs.values()))).named
+    return pd.DataFrame({"Measure": table["Measure"].map(named),
                          **{names[k]: [measure_cell(v, kind) for v, kind in zip(table[k], table["Kind"])] for k in runs}})
+
+
+def retirement_ages_card(runs, keys, kept, names, colour, column):
+    """When the paths retired, for compared portfolios in a plan with a wealth target; one person of a couple at a time."""
+    plan = next(iter(runs.values())).plan
+    people = {name: (who, holder) for who, holder, name in zip(PEOPLE, holders(plan), people_names(plan))
+              if holder["person"].get("retire_at_wealth")}
+    people = {name: value for name, value in people.items() if not retirement_age_lines(runs, column, value[0]).empty}
+    if not people:
+        return
+    with card("compareages"):
+        name = next(iter(people))
+        if len(people) > 1:
+            name = st.segmented_control("Whose retirement", list(people), required=True, label_visibility="collapsed",
+                                        key=sticky_choice("compare_person", list(people)))
+        who, holder = people[name]
+        ages = once(("compare_age_rows", *kept, who), lambda: retirement_age_lines(runs, column, who))
+        earliest, latest = retirement_window(holder)
+        chart_title("When you retire" if not is_couple(plan) or name == "You" else f"When {name} retires",
+                    "The share of paths retired by each age, one line per portfolio. Each path "
+                    "retires the day after " + ("the household's" if is_couple(plan) else "its") + " wealth first reaches the target"
+                    + (f", not before {earliest}" if earliest else "") + f", and at {latest} at the latest.")
+        draw_once(("compare_ages", *kept, who), lambda: ages_chart(ages, keys, names, colour, column, latest))
 
 
 def ages_chart(ages, keys, names, colour, column, latest):
@@ -165,16 +191,8 @@ def comparison(runs, names, colours, marks, measures, words):
                      column_config={"Measure": st.column_config.TextColumn("Measure", pinned=True, width="large")})
         explain(words["table"])
     colour = alt.Color(f"{column}:N", scale=alt.Scale(domain=labels, range=[colours[k] for k in keys]))
-    ages = (once(("compare_age_rows", *kept), lambda: retirement_age_lines(runs, column)) if column == "Portfolio"
-            else pd.DataFrame())
-    if not ages.empty:
-        with card("compareages"):
-            earliest, latest = retirement_window(next(iter(runs.values())).plan)
-            chart_title("When you retire", "The share of paths retired by each age, one line per portfolio. Each path "
-                                           "retires the day after its wealth first reaches the target"
-                                           + (f", not before {earliest}" if earliest else "")
-                                           + f", and at {latest} at the latest.")
-            draw_once(("compare_ages", *kept), lambda: ages_chart(ages, keys, names, colour, column, latest))
+    if column == "Portfolio":
+        retirement_ages_card(runs, keys, kept, names, colour, column)
     with card("comparewealth"):
         left, right = st.columns([3, 1.4], vertical_alignment="center")
         with left:
@@ -193,8 +211,9 @@ def comparison(runs, names, colours, marks, measures, words):
         with left:
             chart_title("Year by year", f"The median across paths of one flow in each year, by {words['each']}.")
         with mid:
+            named = derived(next(iter(runs.values()))).named
             flow = st.selectbox("Flow", flows, key=sticky_choice("compare_flow", flows, DEFAULT_FLOW),
-                                format_func=lambda f: f"{f} (withdrawals)" if f == "Spending" else f)
+                                format_func=lambda f: f"{f} (withdrawals)" if f == "Spending" else named(f))
         with right:
             retired = st.toggle("Full retired years only", key=sticky("compare_retired", True), help=words["retired"])
         bars = once(("compare_year_rows", *kept, flow, retired), lambda: yearly_medians(runs, flow, retired, column))
@@ -236,7 +255,7 @@ def compare_page(run):
                        + (f" ({STRATEGY_NAMES[rule]} spending)" if len(rules) > 1 else "") + ". Today's dollars.")
         d = derived(first)
         # With a wealth target each portfolio retires at its own dates, so the marker is the latest age.
-        marks = (milestones(first.plan, d.start, d.end) if first.plan["person"].get("retire_at_wealth") else d.marks)
+        marks = (milestones(first.plan, d.start, d.end) if has_target(first.plan) else d.marks)
         comparison(runs, {name: name for name in runs}, portfolio_colours(runs), marks, portfolio_measures(first.plan),
                    PORTFOLIO_WORDS)
     else:
@@ -264,7 +283,7 @@ def future_fan(run, names, marks):
                                             key=sticky_choice("portfolio_result", names, names[0]))
         draw_once(("market_fan", id(run), selected), lambda: charts.band_chart(
             portfolios.paths.loc[portfolios.paths["Portfolio"] == selected], "Growth of $100 in today's dollars · log scale",
-            log=True, color=PORTFOLIO_COLOURS[selected], marks=marks))
+            log=True, color=portfolio_palette(names)[selected], marks=marks))
         st.caption("Dark band: the middle half of paths. Light band: 90% of paths. Line: the median at each month.")
 
 
@@ -275,17 +294,18 @@ def markets_page(run):
     plan, portfolios, market = run.plan, run.portfolios, run.market
     tickers = list(plan["assets"])
     colours = charts.ticker_colours(tickers)
-    cols = st.columns(2, gap="medium")
-    for column, (title, section) in zip(cols, (("Outside super", "outside"), ("Inside super", "super"))):
-        with column, card(f"alloc_{section}"):
-            balance = plan["outside"]["investment_balance"] if section == "outside" else plan["super"]["balance"]
-            chart_title(f"{title} · {compact(balance)}",
-                        "Rebalanced every January" if plan[section]["rebalance"] == "annual" else "Buy and hold")
+    # The outside and super mixes; a couple can hold more than one of either (``analysis.mixes``), two to a row.
+    held = mixes(plan)
+    slots = [column for _ in range(0, len(held), 2) for column in st.columns(2, gap="medium")]
+    for number, (column, mix) in enumerate(zip(slots, held)):
+        title, balance = mix["title"], mix["balance"]
+        with column, card(f"alloc_{number}"):
+            chart_title(f"{title} · {compact(balance)}", "Rebalanced every January" if mix["rebalance"] else "Buy and hold")
             weights = pd.DataFrame([{"Ticker": t, "Weight": w, "Label": f"{t} {w:.0%}", "Amount": w * balance}
-                                    for t, w in plan[section]["weights"].items()])
+                                    for t, w in mix["weights"].items()])
             a, b = st.columns([1, 1.1], vertical_alignment="center")
             with a:
-                draw_once(("market_weights", id(run), section), lambda: charts.allocation_pie(weights, tickers))
+                draw_once(("market_weights", id(run), number), lambda: charts.allocation_pie(weights, tickers))
             with b:
                 legend([(f"{t} {w:.0%}", colours[t]) for t, w in zip(weights["Ticker"], weights["Weight"])])
                 stats = portfolios.summary.set_index("Portfolio").loc[title]
@@ -306,7 +326,7 @@ def markets_page(run):
                 x=alt.X("Date:T", title=None, axis=charts.year_axis(history)),
                 y=alt.Y("Growth of 100:Q", scale=alt.Scale(type="log"), title="Growth of $100 · log scale",
                         axis=charts.log_axis(float(history["Growth of 100"].min()), float(history["Growth of 100"].max()))),
-                color=alt.Color("Portfolio:N", scale=alt.Scale(domain=names, range=[PORTFOLIO_COLOURS[n] for n in names])),
+                color=alt.Color("Portfolio:N", scale=alt.Scale(domain=names, range=[portfolio_palette(names)[n] for n in names])),
                 tooltip=[alt.Tooltip("Date:T", format="%b %Y"), "Portfolio:N",
                          alt.Tooltip("Growth of 100:Q", format="$,.0f")]
             ).properties(height=MEDIUM), "Portfolio", names, "history")[0]))
@@ -326,10 +346,15 @@ def markets_page(run):
                 "not observed fund performance. Rebalancing matters: an annually rebalanced mix of volatile, weakly "
                 "correlated assets can grow faster than any of its parts, because each January it sells what rose and "
                 "buys what fell."
-                + (f" The **combined** portfolio is both accounts together: {shares['Outside super']:.1%} outside and "
-                   f"{shares['Inside super']:.1%} inside super at the start, by invested balance. Each account keeps its "
+                + (" The **combined** portfolio is "
+                   + ("both accounts" if len(shares) == 2 else "these portfolios") + " together: "
+                   + (f"{shares['Outside super']:.1%} outside and {shares['Inside super']:.1%} inside super"
+                      if set(shares) == {"Outside super", "Inside super"} else
+                      ", ".join(f"{part:.1%} {title}" for title, part in shares.items()))
+                   + " at the start, by invested balance. Each account keeps its "
                    "own mix; money never moves between them, so the split drifts with returns." if shares else ""))
-    names = [p for p in ("Outside super", "Inside super", "Combined") if p in set(portfolios.paths["Portfolio"])]
+    simulated = set(portfolios.paths["Portfolio"])
+    names = [p for p in (*(mix["title"] for mix in held), COMBINED) if p in simulated]
     future_fan(run, names, milestones(plan, portfolios.dates[0], portfolios.dates[-1]))
     outcomes = portfolios.outcomes
     with card("distributions"):

@@ -138,7 +138,7 @@ def test_no_exchange_rate_is_read_when_every_ticker_is_in_the_chosen_currency(st
 def test_plan_currency_defaults_by_file_version_and_franking_reaches_the_ledger(stores):
     root, tickers, _ = stores
     plan = default_plan()
-    assert plan["schema_version"] == 4 and plan["market"]["currency"] == "AUD" and plan["franking"] == {}
+    assert plan["schema_version"] == 5 and plan["market"]["currency"] == "AUD" and plan["franking"] == {}
     old = {k: v for k, v in plan.items() if k != "franking"}
     old = {**old, "schema_version": 3, "market": {k: v for k, v in plan["market"].items() if k != "currency"}}
     assert normalize_plan(old)["market"]["currency"] == "USD"  # earlier files keep the returns they were run with

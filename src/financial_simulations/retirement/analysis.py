@@ -8,14 +8,40 @@ import pandas as pd
 
 from financial_simulations.markets.resampling import Sampler, sample_indices
 from financial_simulations.data.plan_markets import plan_markets
-from financial_simulations.retirement.plan import future_observations, horizon, retirement_window
+from financial_simulations.retirement import plan as plans
+from financial_simulations.retirement.plan import future_observations, horizon, is_couple, latest_retirement, people_names
 from financial_simulations.retirement.real import stock_deflator
-from financial_simulations.rules.au.superannuation import birthday
 
 
 PORTFOLIOS = (("Outside super", "outside"), ("Inside super", "super"))
 COMBINED = "Combined"
 QUANTILES = (0.05, 0.25, 0.5, 0.75, 0.95)
+
+
+def mixes(plan: dict) -> list:
+    """The portfolios to simulate, each with ``title``, ``kind``, ``owners``, ``weights``, ``rebalance`` (yes or no)
+    and today's ``balance``: the outside mix and the super mix.
+
+    A couple's accounts of one kind that hold the same mix the same way are one portfolio. Where they differ, the
+    title says whose each is, for example *Outside super · Sam and joint*.
+    """
+    names = {**dict(zip(("you", "partner"), people_names(plan))), "joint": "joint"}
+    out = []
+    for title, kind in PORTFOLIOS:
+        found = []
+        for account in (account for account in plans.accounts(plan) if account["kind"] == kind):
+            alike = next((mix for mix in found if mix["weights"] == account["weights"]
+                          and mix["rebalance"] == (account["rebalance"] == "annual")), None)
+            if alike is None:
+                found.append({"title": title, "kind": kind, "owners": [account["owner"]], "weights": account["weights"],
+                              "rebalance": account["rebalance"] == "annual", "balance": account["balance"]})
+            else:
+                alike["owners"].append(account["owner"])
+                alike["balance"] += account["balance"]
+        for mix in found if is_couple(plan) and len(found) > 1 else ():
+            mix["title"] = f"{title} · {' and '.join(names[owner] for owner in mix['owners'])}"
+        out += found
+    return out
 
 
 @dataclass(frozen=True)
@@ -124,8 +150,9 @@ def _calendar_years(dates, snapshots, values) -> list[tuple[int, np.ndarray]]:
 
 
 def retirement_start(plan: dict) -> date:
+    """The latest day the household retires, never before the first day."""
     start, _, _ = horizon(plan)
-    return max(start, birthday(plan["person"]["date_of_birth"], retirement_window(plan)[1]))
+    return max(start, latest_retirement(plan))
 
 
 def analyse_portfolios(plan: dict, market, target_dates, progress=None, indices=None) -> PortfolioAnalysis:
@@ -152,9 +179,9 @@ def analyse_portfolios(plan: dict, market, target_dates, progress=None, indices=
         indices = np.stack(rows).astype(np.int32)
     elif indices.shape != (count, steps):
         raise ValueError("The supplied draws do not match the plan's paths and dates.")
-    accounts = {title: (np.array([plan[section]["weights"].get(t, 0.0) for t in market.path.assets]),
-                        plan[section]["rebalance"] == "annual") for title, section in PORTFOLIOS}
-    balances = {"Outside super": plan["outside"]["investment_balance"], "Inside super": plan["super"]["balance"]}
+    held = mixes(plan)
+    accounts = {mix["title"]: (np.array([mix["weights"].get(t, 0.0) for t in market.path.assets]), mix["rebalance"]) for mix in held}
+    balances = {mix["title"]: mix["balance"] for mix in held}
     shares = {a: b / sum(balances.values()) for a, b in balances.items()} if sum(balances.values()) > 0 else {}
 
     history_dates = tuple(market.path.dates)

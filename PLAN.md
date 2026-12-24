@@ -18,7 +18,7 @@ auditable single-person daily ledger; multi-year runs need later-year rules. See
 [1A](docs/validation/stage-1a.md), [1B](docs/validation/stage-1b.md),
 [1C](docs/validation/stage-1c.md) and [1D](docs/validation/stage-1d.md).
 
-The initial retirement scenario is for one person who remains an Australian tax resident. Couples follow after the single-person model is validated. Account ownership, dates of birth and access conditions should be represented individually from the start so that adding a partner does not require replacing the engine.
+The initial retirement scenario is for one person who remains an Australian tax resident. A couple is implemented in the same ledger ([ADR 0070](docs/decisions/0070-a-couple-in-one-ledger.md)). Account ownership, dates of birth and access conditions should be represented individually from the start so that adding a partner does not require replacing the engine.
 
 The companion [literature review](docs/literature-review.md) records the research behind the model choices, their limitations and the recommended order of implementation.
 
@@ -309,9 +309,9 @@ A percentage-of-remaining-wealth policy can avoid numerical depletion while deli
 
 ### 2E. Couples
 
-After the single-person model is validated, add separate ages, work/retirement dates, account ownership, individual income taxes, separate super release dates and pension records, plus household spending and joint taxable ownership shares.
+Implemented 2026-12-24 ([methodology](docs/methodology/couples.md)): separate ages, work and retirement dates, account ownership, income taxes, super release dates and pension records, with shared cash and spending, a joint portfolio and shares in an investment property ([ADR 0070](docs/decisions/0070-a-couple-in-one-ledger.md)). The interval in which one partner can reach super and the other cannot is tested. The Age Pension, seniors offset and Medicare rules use both people's circumstances ([ADR 0071](docs/decisions/0071-couple-tax-and-age-pension.md)), and results show the household in stages and each person's own figures ([ADR 0072](docs/decisions/0072-couple-results-in-stages.md)).
 
-Validate the interval in which one partner can access super and the other cannot. Extend Age Pension means tests and eligibility to household circumstances. Subsequently add survivor spending, benefit and account transitions, with sourced death-benefit rules before modelling those events.
+Next: survivor spending, benefit and account transitions, with sourced death-benefit rules before modelling those events. Then, as the user chooses: comparing retirement ages for the two people on shared paths, splitting super contributions, and part-time work.
 
 ## Prioritised extensions
 

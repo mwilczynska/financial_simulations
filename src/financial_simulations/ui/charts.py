@@ -15,21 +15,32 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import (ACCOUNT_COLOURS, MORTGAGE_COLOUR, MOVED_HOME_COLOUR, PROPERTY_COLOUR,
                                                      PROPERTY_LOAN_COLOUR, ADDED_COLOUR, AXIS, BLUE, FLOW_COLOURS, INK,
-                                                     INK_SECONDARY, MUTED, NET_COLOUR, PORTFOLIO_COLOURS, SURFACE,
-                                                     TICKER_COLOURS, TIER_COLOURS)
+                                                     INK_SECONDARY, MUTED, NET_COLOUR, OWNER_COLOURS, SURFACE,
+                                                     TICKER_COLOURS, TIER_COLOURS, portfolio_palette)
+from financial_simulations.retirement.couples import named, owner_names
 from financial_simulations.retirement.outcomes import TIERS
+from financial_simulations.retirement.plan import holders, is_couple, people_names, whose
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui.state import compact
 from financial_simulations.ui.theme import MEDIUM, SHORT, TALL
 
 
 YEAR_TITLE = "Year ending 30 June"
-BORN = {"date": None}  # the current plan's birth date, set before results are drawn, for "Age" in tooltips
+# The people of the plan on screen, set before results are drawn (``set_people``): each one's birth date and what their
+# age is called in a hover box. ``plan`` is a couple's, for the names in their charts; None for one person.
+PEOPLE = {"births": [], "plan": None}
 ZOOM_COUNT = [0]
 SHOWN_PATHS = 300  # funded paths drawn; every path that ran out is drawn as well
 ADDED_LABEL, NET_LABEL = "Added to outside investments (line)", "Net change in wealth (line)"
 BAND_NAMES = {"P05": "5th percentile (1 in 20 paths lower)", "P25": "25th percentile", "P50": "Median",
               "P75": "75th percentile", "P95": "95th percentile (1 in 20 paths higher)"}
+
+
+def set_people(plan):
+    """Say whose results the charts are about, for ages in hover boxes and a couple's names."""
+    names = [f"{whose(name)} age" for name in people_names(plan)] if is_couple(plan) else ["Your age"]
+    PEOPLE.update(births=[(title, date.fromisoformat(holder["person"]["date_of_birth"]))
+                          for title, holder in zip(names, holders(plan))], plan=plan if is_couple(plan) else None)
 
 
 def zoomable(chart):
@@ -85,26 +96,30 @@ def symlog_axis(upper):
     return alt.Axis(values=ticks, labelExpr=labels, labelOverlap=False)
 
 
+AGES = ("Age", "Age 2")  # one column for each person
+
+
 def add_age(frame, field="Date"):
-    """Add an Age column (whole years on that date, or at 30 June for a financial year) when a birth date is known."""
-    born = BORN["date"]
-    if born is None or field not in frame:
+    """Add each person's age (whole years on that date, or at 30 June for a financial year) as the ``AGES`` columns."""
+    if not PEOPLE["births"] or field not in frame:
         return frame
 
-    def age(value):
+    def age(value, born):
         day = date(int(value), 6, 30) if field == "FY ending" else pd.Timestamp(value).date()
         return age_on(born, day) if day >= born else None
 
     # A long table repeats each date for every series or path, so the age is worked out once for each date.
     codes, values = pd.factorize(frame[field])
-    ages = [age(value) for value in values]
     frame = frame.copy()
-    frame["Age"] = [ages[code] for code in codes]
+    for column, (_, born) in zip(AGES, PEOPLE["births"]):
+        ages = [age(value, born) for value in values]
+        frame[column] = [ages[code] for code in codes]
     return frame
 
 
 def age_tooltip(frame):
-    return [alt.Tooltip("Age:Q", title="Your age", format="d")] if "Age" in frame else []
+    return [alt.Tooltip(f"{column}:Q", title=title, format="d") for column, (title, _) in zip(AGES, PEOPLE["births"])
+            if column in frame]
 
 
 def period(end_year):
@@ -113,20 +128,21 @@ def period(end_year):
 
 
 def with_period(frame, years=None):
-    """Add ``Period`` (the financial year in words) and, when a birth date is known, ``FY age`` (age at its 30 June).
+    """Add ``Period`` (the financial year in words) and each person's age at its 30 June (``FY Age``, ``FY Age 2``).
 
     ``years`` gives each row's financial year when the frame has no ``FY ending`` column.
     """
     years = list(frame["FY ending"] if years is None else years)
-    born = BORN["date"]
-    age = {"FY age": [age_on(born, date(int(y), 6, 30)) for y in years]} if born else {}
-    return frame.assign(Period=[period(y) for y in years], **age)
+    ages = {f"FY {column}": [age_on(born, date(int(y), 6, 30)) for y in years]
+            for column, (_, born) in zip(AGES, PEOPLE["births"])}
+    return frame.assign(Period=[period(y) for y in years], **ages)
 
 
 def year_tooltip():
-    """Tooltip rows for a frame from ``with_period``: the year, then the age on its own row."""
-    age = [alt.Tooltip("FY age:Q", title="Your age at 30 June", format="d")] if BORN["date"] else []
-    return [alt.Tooltip("Period:N", title="Year"), *age]
+    """Tooltip rows for a frame from ``with_period``: the year, then each age on its own row."""
+    ages = [alt.Tooltip(f"FY {column}:Q", title=f"{title} at 30 June", format="d")
+            for column, (title, _) in zip(AGES, PEOPLE["births"])]
+    return [alt.Tooltip("Period:N", title="Year"), *ages]
 
 
 def milestone_layers(marks, x="Date:T"):
@@ -190,15 +206,24 @@ def band_chart(frame, title, *, log=False, symlog=False, color=BLUE, percent=Fal
     return chart
 
 
-def accounts(daily):
+def accounts(daily, by_person=False):
     """Balances by account in a fixed order, with any loans as negative balances, and their labels and colours.
 
     The accounts are assets, then an investment property's value and the home you moved into (both in total
     wealth); each loan column appears only when something is
-    owed on the path, so the sum of a row is total wealth net of the loans.
+    owed on the path, so the sum of a row is total wealth net of the loans. ``by_person`` groups a couple's accounts by
+    whose they are instead: shared cash, each person's investments and super together, and joint investments.
     """
-    colours = dict(ACCOUNT_COLOURS)
-    frame = daily[list(ACCOUNT_COLOURS)].copy()
+    if by_person:
+        names = {"cash": "Shared cash", **owner_names(PEOPLE["plan"])}
+        frame = pd.DataFrame({"cash": daily["cash"], **{who: daily[[f"{name}_{who}" for name in (
+            "outside_investments", "accumulation", "pension")]].sum(axis=1) for who in ("you", "partner")},
+            "joint": daily["outside_investments_joint"]})
+        frame = frame[[who for who in names if who != "joint" or (frame["joint"] > 0.005).any()]]
+        colours = {who: (names[who], OWNER_COLOURS[who]) for who in frame}
+    else:
+        colours = dict(ACCOUNT_COLOURS)
+        frame = daily[list(ACCOUNT_COLOURS)].copy()
     for column, colour in (("property_value", PROPERTY_COLOUR), ("home_in_wealth", MOVED_HOME_COLOUR)):
         if column in daily and (daily[column] > 0.005).any():
             colours[column] = colour
@@ -210,12 +235,12 @@ def accounts(daily):
     return frame, colours
 
 
-def balances_chart(daily, height=MEDIUM, x=None, zoom=True, **axis):
+def balances_chart(daily, height=MEDIUM, x=None, zoom=True, by_person=False, **axis):
     """Stacked month-end balances by account, in a fixed account order and colour; a mortgage stacks below zero.
 
     ``x`` replaces the date encoding and ``zoom=False`` leaves zooming to the caller, for a panel of a stacked chart.
     """
-    frame, colours = accounts(daily)
+    frame, colours = accounts(daily, by_person)
     labels = [v[0] for v in colours.values()]
     monthly = frame.resample("ME").last().reset_index()
     long = monthly.melt("Date", var_name="account", value_name="balance")
@@ -523,8 +548,14 @@ def flow_domain(frame, field, extra=()):
     return [low - pad, top + pad]
 
 
+def flow_palette():
+    """Each flow's colour in stacking order, with a couple's names on their two salaries (``couples.named``)."""
+    plan = PEOPLE["plan"]
+    return FLOW_COLOURS if plan is None else {named(plan, flow): colour for flow, colour in FLOW_COLOURS.items()}
+
+
 def flow_colour(items, palette=None):
-    palette = {**FLOW_COLOURS, NET_LABEL: NET_COLOUR, ADDED_LABEL: ADDED_COLOUR, **(palette or {})}
+    palette = {**flow_palette(), NET_LABEL: NET_COLOUR, ADDED_LABEL: ADDED_COLOUR, **(palette or {})}
     return alt.Color("Flow:N", sort=items, scale=alt.Scale(domain=items, range=[palette[f] for f in items]),
                      legend=alt.Legend(columns=5, symbolType="square"))
 
@@ -601,7 +632,7 @@ def cursor_layers(frame, x, cursor, tooltip, first, last):
 def flow_items(household, additions):
     """The flows with any money on this path, in their fixed order, and the legend items (the two lines included)."""
     largest = household.groupby("Flow")["AUD"].apply(lambda v: v.abs().max())
-    order = [f for f in FLOW_COLOURS if largest.get(f, 0.0) > 1e-6]
+    order = [f for f in flow_palette() if largest.get(f, 0.0) > 1e-6]
     return order, order + [NET_LABEL] + ([ADDED_LABEL] if (additions["AUD"].abs() > 1e-6).any() else [])
 
 
@@ -612,7 +643,8 @@ def fy_span(end_year, first, last, inset=0.16):
     return start + pad, end - pad, start + (end - start) / 2
 
 
-def path_story(growth, kinds, colours, daily, household, additions, marks, states, heights=(300, 250, 330), group=False):
+def path_story(growth, kinds, colours, daily, household, additions, marks, states, heights=(300, 250, 330), group=False,
+               by_person=False):
     """One path in three panels on one date axis: markets, balances by account, and money in and out.
 
     ``growth`` is the path's growth of $1 in today's dollars by series (``kinds`` names each a portfolio or a
@@ -620,7 +652,8 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
     ``additions`` the yearly amounts added to outside investments. ``states`` holds the legend state of the markets
     and flows panels. The panels share the x scale, so a drag or Shift+scroll moves all three, and one hairline
     follows the pointer through all three. With ``group`` the frames summarise a group of paths (median growth
-    and balances at month ends, average flows) and the axis titles say so.
+    and balances at month ends, average flows) and the axis titles say so. ``by_person`` stacks a couple's wealth by whose
+    it is (``accounts``).
 
     Speed (ADR 0056): the canvas renderer, a hover strip per month instead of a nearest-point search, and the
     weekly lines sent one row per week.
@@ -681,12 +714,13 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
         first, last)).properties(height=heights[0])
 
     # Wealth: the stacked balances.
-    balances, colours = accounts(daily)
+    balances, colours = accounts(daily, by_person)
     balances = balances.reindex(months, method="ffill")
     wealth_months = add_age(stamp.assign(Total=balances.sum(axis=1).to_numpy(),
                                          **{f"a{i}": balances[a].to_numpy() for i, a in enumerate(colours)}))
     rules = milestone_layers(marks)[:1]
-    areas = balances_chart(daily, x=x(), zoom=False, minExtent=wide).add_params(zoom).properties(name="story_wealth_0")
+    areas = balances_chart(daily, x=x(), zoom=False, by_person=by_person, minExtent=wide).add_params(zoom).properties(
+        name="story_wealth_0")
     wealth = alt.layer(areas, *rules, *cursor_layers(
         wealth_months, x, cursor, [*when, *age_tooltip(wealth_months),
                                    alt.Tooltip("Total:Q", title="Total wealth", format="$,.0f"),
@@ -774,7 +808,8 @@ def overlay_histogram(frame, field, title, *, series, log=False, percent=True, h
         part = part.loc[part[field] > 0]
         part["log_value"] = np.log10(part[field])
         value = "log_value"
-    scale = alt.Scale(domain=list(series), range=[PORTFOLIO_COLOURS[n] for n in series])
+    palette = portfolio_palette(series)
+    scale = alt.Scale(domain=list(series), range=[palette[n] for n in series])
     ticks = [np.log10(v) for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6)]
     axis = (alt.Axis(labelExpr="'$' + format(pow(10, datum.value), ',.0f')", title=title, values=ticks) if log
             else alt.Axis(format=".0%" if percent else ",.2f", title=title))

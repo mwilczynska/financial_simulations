@@ -29,6 +29,11 @@ previous one. Each parameter is treated as follows:
 | Energy supplement | Held at $14.10 a fortnight | **Assumption** (inherited) |
 | Age Pension assets limits, income free area, deeming threshold | CPI each 1 July, rounded to $250, $2 and $200 | Projected |
 | Deeming rates, tapers, Work Bonus | Held at current values | Inherited |
+| Couple Age Pension rate | As the single rate: basic rate with wage growth, supplement and its taxable part with CPI, each rounded to 10 cents; energy supplement held at $10.60 | Projected |
+| Couple Age Pension limits (combined) | CPI each 1 July, rounded to $500 of assets, $4 of the free area and $200 of the deeming threshold | Projected |
+| Couple SAPTO | The $1,602 maximum and the Regulations' formula stay. The threshold is worked out again from each year's tax rates, so it rises from $31,847 to $32,822 when the first rate falls to 14% in 2027-28 | Enacted (inherited) |
+| Medicare family threshold | Set by legislation each year; frozen at the latest value | **Assumption** |
+| Family MLS thresholds | Twice the projected single thresholds | Projected |
 | `assumed_cpi_annual`, `assumed_wage_growth_annual` | Declared inputs | **Assumption** |
 
 ## Indexation approximation

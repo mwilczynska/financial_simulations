@@ -67,6 +67,10 @@ def ledger_parts(path: int, result: LedgerResult) -> tuple[pa.Table, pa.Table, d
               "daily_columns": list(result.daily.columns),
               "events_columns": list(result.events.columns),
               "retirement_date": None if result.retirement_date is None else result.retirement_date.isoformat()}
+    if result.partner_annual is not None:  # a couple: the second person's records and both dates
+        iso = lambda day: None if day is None else day.isoformat()
+        record["partner"] = {"annual": _plain(result.partner_annual), "retirement_date": iso(result.partner_retirement_date),
+                             "couple_retired": iso(result.couple_retired)}
     return (pa.Table.from_pandas(daily, preserve_index=False), pa.Table.from_pandas(events, preserve_index=False),
             record)
 
@@ -142,9 +146,12 @@ class LedgerStore:
         daily[index] = daily[index].astype(record["daily_index_dtype"])
         daily = daily.set_index(index)
         events = self._frame(EVENTS, record["events_row_group"], record["events_columns"])
-        retired = record.get("retirement_date")  # absent from ledgers stored before ADR 0063
+        day = lambda text: None if text is None else date.fromisoformat(text)
+        partner = record.get("partner")
+        second = () if partner is None else (_restore(partner["annual"]), day(partner["retirement_date"]),
+                                             day(partner["couple_retired"]))
         return LedgerResult(daily, events, _restore(record["annual"]), _restore(record["outstanding"]),
-                            None if retired is None else date.fromisoformat(retired))
+                            day(record.get("retirement_date")), *second)  # no date in ledgers stored before ADR 0063
 
 
 def _store_chunk(plans, market, indices, paths, scratch):
@@ -175,9 +182,7 @@ def store_all_ledgers(plans, market, portfolios, folders: dict, scratch: Path, p
     Each worker writes its paths to ``scratch``; they are then merged into one ledger set per strategy and the
     scratch files removed. Returns the stored path count by rule. ``progress(done, total)`` counts ledgers.
     """
-    from financial_simulations.retirement.paths import _POOL, _pool, _without_main_module, worker_count
-    from concurrent.futures import as_completed
-    from concurrent.futures.process import BrokenProcessPool
+    from financial_simulations.retirement.paths import spread, worker_count
 
     count = plans[0]["market"]["retirement_paths"]
     total = count * len(plans)
@@ -193,18 +198,11 @@ def store_all_ledgers(plans, market, portfolios, folders: dict, scratch: Path, p
             if progress:
                 progress(len(out), total)
     else:
-        pool = _pool(workers)
-        with _without_main_module():
-            futures = [pool.submit(_store_chunk, plans, market, portfolios.indices[chunk], chunk.tolist(), scratch)
-                       for chunk in chunks]
-        try:
-            for future in as_completed(futures):
-                out += future.result()
-                if progress:
-                    progress(len(out), total)
-        except BrokenProcessPool:
-            _POOL.clear()
-            raise
+        jobs = [(plans, market, portfolios.indices[chunk], chunk.tolist(), scratch) for chunk in chunks]
+        for part in spread(_store_chunk, jobs, workers):
+            out += part
+            if progress:
+                progress(len(out), total)
     stored = {}
     for plan in plans:
         rule = plan["spending"]["rule"]

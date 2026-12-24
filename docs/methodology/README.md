@@ -9,7 +9,7 @@ Stage 1B empirical replay/bootstrap, the Stage 1C Gaussian benchmark and
 assumption grid, the GARCH filtered-historical-simulation generator, batched
 cash-flow accounting and Stage 1D evaluation are implemented. Retirement
 rules are implemented for 2026-27 ([register](../rules/au-2026-27.md));
-the single-person account ledger, projected later-year rules and the first
+the account ledger for one person or a couple, projected later-year rules and the first
 stochastic planner pass are implemented within their documented limits.
 
 ## Document register
@@ -27,15 +27,15 @@ stochastic planner pass are implemented within their documented limits.
 | Reporting and outcome measures | [Baseline reporting](portfolio-accounting.md) and [evaluation](evaluation.md): implemented | Daily performance drawdown, account value, allocation, flows, percentiles, targets, recovery, paired portfolios, holdouts and source segments |
 | Australian personal tax | [Australian rules](australian-rules.md): 2026-27 rules implemented; ledger timing planned | Dated rules, income components, AUD cost bases, gains/losses, credits and payment timing |
 | Super accumulation and contributions | [Australian rules](australian-rules.md): 2026-27 caps, SG and fund tax implemented | Eligibility, contribution history, caps, fund-return conventions and costs |
-| Age Pension and SAPTO | [Age Pension](age-pension.md): implemented for a single person | Means test, deeming, Work Bonus, tax treatment, SAPTO, senior Medicare thresholds and projection |
+| Age Pension and SAPTO | [Age Pension](age-pension.md): implemented for a single person; [couples](couples.md#age-pension) | Means test, deeming, Work Bonus, tax treatment, SAPTO, senior Medicare thresholds and projection |
 | Home loan | [Home loan](home-loan.md): implemented (fixed rate, one borrower) | Required repayments, extra repayments and redraw, net wealth, tax and Age Pension treatment |
 | Investment property | [Investment property](investment-property.md): implemented (fixed growth, never sold, one owner) | Rent, running costs and a second loan before spending, rental losses quarantined or offset, spendable wealth for spending rules, Age Pension treatment |
-| Single-person retirement ledger | [Retirement ledger](retirement-ledger.md): implemented for 2026-27 | Daily accounts, distributions, CGT parcels, contributions timing, pensions, annual assessment and shortfalls |
+| Retirement ledger | [Retirement ledger](retirement-ledger.md): implemented for one person or a couple | Daily accounts, distributions, CGT parcels, contributions timing, pensions, annual assessment and shortfalls |
 | Downloaded tickers and currency | [Downloaded tickers and the return currency](downloaded-tickers-and-currency.md): implemented and tested | ASX and US ticker names, download checks and local store, AUD/USD conversion with AUDUSD spot, franking share, limitations |
 | Ticker plans and browser app | [Plan and app](plan-and-app.md): schema v2 implemented and locally validated | Local processed ticker provenance, two portfolio mixes, joint daily resampling, interactive and PNG results, consolidated outputs |
 | Super access and retirement pensions | [Australian rules](australian-rules.md): access dates, minimum payments and transfer balance implemented | Release conditions, access dates, transfer records, minimum payments and mixed withdrawals |
 | Age Pension and longevity | Planned | Eligibility, means tests, residence, mortality sources and improvement assumptions |
-| Couples | Planned | Individual ownership/tax, separate access dates, household spending and survivor extensions |
+| Couples | [Couples](couples.md): implemented for two people who live together to the end of the run; the survivor stage is planned | Whose money, saving and paying in proportion, two retirements and three spending amounts, joint tax rules, combined Age Pension tests, results in stages and by person |
 
 Create a substantive document for a topic when its design or implementation begins. A planned entry is not a claim that the calculation, rule research or validation is complete. Split large topics into smaller documents as necessary.
 

@@ -23,6 +23,8 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
+from financial_simulations.retirement.ledger import OWNERS
+
 
 STOCKS = ("cash", "outside_investments", "accumulation", "pension", "mortgage", "property_value", "property_loan", "home_value", "home_in_wealth", "total",
           "spendable", "pending_contributions", "tax_liabilities")
@@ -54,12 +56,18 @@ def year_deflator(fy_ending: int, start, cpi: float) -> float:
     return (1 + cpi) ** (int(fy_ending) - _fy_end(pd.Timestamp(start)))
 
 
+def _kind(column: str) -> str:
+    """The household column a ledger column belongs to: ``salary`` for a couple's ``salary_partner``."""
+    name, _, owner = column.rpartition("_")
+    return name if owner in OWNERS else column
+
+
 def real_daily(daily: pd.DataFrame, cpi: float) -> pd.DataFrame:
-    """A ledger's daily frame in today's dollars (dollars of its first day)."""
+    """A ledger's daily frame in today's dollars (dollars of its first day), a couple's own columns included."""
     start = daily.index[0]
     real = daily.copy()
-    stocks = [c for c in STOCKS if c in real]
-    flows = [c for c in FLOWS if c in real]
+    stocks = [c for c in real if _kind(c) in STOCKS]
+    flows = [c for c in real if _kind(c) in FLOWS]
     real[stocks] = real[stocks].div(stock_deflator(real.index, start, cpi), axis=0)
     real[flows] = real[flows].div(flow_deflator(real.index, start, cpi), axis=0)
     return real
