@@ -3,7 +3,7 @@
 Date: 2026-12-26.
 
 Status: accepted; implemented and tested. Extends [ADR 0052](0052-home-loan-in-the-ledger.md), which left offset accounts
-beyond a redraw out.
+beyond a redraw out. [ADR 0076](0076-offset-account-on-an-investment-loan.md) adds one to an investment property's loan.
 
 ## Context
 

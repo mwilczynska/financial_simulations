@@ -9,11 +9,11 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import BOLD_SERIES, portfolio_palette
 from financial_simulations.retirement.couples import PEOPLE, own, owner_names
-from financial_simulations.retirement.flows import OFFSET_ACCOUNT, account_flows, fold_taxes, household_flows
+from financial_simulations.retirement.flows import OFFSET_ACCOUNTS, account_flows, fold_taxes, household_flows
 from financial_simulations.retirement.outcomes import TIERS, ending_percentiles
 from financial_simulations.retirement.path_markets import COMBINED_PORTFOLIO, PORTFOLIO, group_markets, path_markets, real_growth
 from financial_simulations.retirement.paths import OFFSET, largest_fall
-from financial_simulations.retirement.plan import called_whose, has_offset, people_names, slug
+from financial_simulations.retirement.plan import called_whose, has_offset, offset_loans, people_names, slug
 from financial_simulations.retirement.real import real_daily, real_events, year_deflator
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
@@ -261,8 +261,7 @@ def group_story(run, d, members, label):
                 "**Money in and out (bottom).** Each bar is the **average** of that flow across the group's paths in "
                 "that financial year, unlike the medians above: averages add up, so the bars sum to the average net "
                 "change in wealth (black line). Tax adds income, contributions, fund and Division 296 tax."
-                + (" The gold dashed line is what was put into the offset account, less what bills took out of it."
-                   if OFFSET in series else ""))
+                + offset_note(run.plan))
 
 
 def story_controls(series, items):
@@ -341,13 +340,20 @@ def path_flow_frames(run, result, daily):
     return cache[(id(run), id(result))][1]
 
 
+def offset_note(plan):
+    """What the money chart's line for offset accounts shows, for a plan with any."""
+    accounts = len(offset_loans(plan))
+    return "" if not accounts else " The gold dashed line is what was put into the **offset " + (
+        "accounts**, less what bills took out of them." if accounts > 1 else "account**, less what bills took out of it.")
+
+
 def flow_frames(run, result, daily):
     start, cpi = daily.index[0], run.plan["assumptions"]["cpi_annual"]
     household = fold_taxes(household_flows(daily, inflation=True))
     household["Flow"] = household["Flow"].map(derived(run).named)
     moves = account_flows(daily, real_events(result.events, start, cpi))
     invested = moves.loc[moves["Flow"] == "Savings invested"] if not moves.empty else moves
-    kept = moves.loc[moves["Account"] == OFFSET_ACCOUNT] if not moves.empty else moves
+    kept = moves.loc[moves["Account"].isin(OFFSET_ACCOUNTS.values())] if not moves.empty else moves
 
     def yearly(part):
         sums = part.groupby("FY ending")["AUD"].sum() if not part.empty else pd.Series(dtype=float, name="AUD")
@@ -439,8 +445,7 @@ def path_story(run, d, path, result, daily):
                 "is the net change in total wealth, which equals the sum of the bars. The dashed line is what was "
                 "**added to outside investments**: it moves money from cash into the portfolio, so it is a line "
                 "rather than a bar."
-                + (" The gold dashed line is what was put into the **offset account**, less what bills took out of it."
-                   if has_offset(run.plan) else "") + "\n\n"
+                + offset_note(run.plan) + "\n\n"
                 "The hairline marks the same month in all three panels, so a market fall can be read straight down "
                 "to its effect on wealth and on that year's investment returns.")
 
@@ -461,8 +466,8 @@ def path_moves(run, d, path, result, daily, marks):
             title = st.segmented_control("Whose accounts", list(names), required=True, label_visibility="collapsed",
                                          key=sticky_choice(result_key(run, "moves_owner"), list(names)))
             whose = names[title]
-        for account in ("Outside investments", "Super (accumulation)", "Account-based pension", OFFSET_ACCOUNT):
-            shared = account == OFFSET_ACCOUNT  # a couple's one account, whoever is picked above
+        for account in ("Outside investments", "Super (accumulation)", "Account-based pension", *OFFSET_ACCOUNTS.values()):
+            shared = account in OFFSET_ACCOUNTS.values()  # a couple's together, whoever is picked above
             part = moves.loc[moves["Account"] == (own(account, whose) if whose and not shared else account)].copy()
             if part.empty:
                 if whose != "joint" and not shared:
@@ -470,8 +475,10 @@ def path_moves(run, d, path, result, daily, marks):
                 continue
             part = charts.with_period(part)
             flows = sorted(part["Flow"].unique())
-            name = "path_moves_" + account.split()[0].lower() + (f"_{whose}" if whose else "")
-            st.markdown(f"**{account}**" + (" (shared)" if shared and whose else ""))
+            name = "path_moves_" + slug(account).split("-")[0] + (f"_{whose}" if whose else "")
+            # With an account on each loan, "Offset account" alone would not say which.
+            title = "Home loan's offset account" if account == OFFSET and len(offset_loans(run.plan)) > 1 else account
+            st.markdown(f"**{title}**" + (" (shared)" if shared and whose else ""))
             state = legend_controls(name, flows)
             # A fixed colour domain keeps hidden flows in the legend so they can be shown again.
 
@@ -489,8 +496,8 @@ def path_moves(run, d, path, result, daily, marks):
         explain("Outside investments receive your leftover pay and are sold to pay spending and tax; super receives "
                 "contributions (after the 15% tax), pays fund tax and moves into the pension; the pension pays you at "
                 "least the yearly minimum."
-                + (" The offset account on your home loan receives spare cash and pays bills when cash runs out; what a "
-                   "shrinking loan no longer needs is taken out to invest." if has_offset(run.plan) else ""))
+                + (" An offset account on a loan receives spare cash and pays bills when cash runs out; what a shrinking loan no "
+                   "longer needs is taken out to invest." if has_offset(run.plan) else ""))
 
 
 def yearly_table(run, d, result, start):

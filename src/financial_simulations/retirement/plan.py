@@ -56,9 +56,11 @@ WEALTH_MEASURES = ("total", "spendable")
 # How a wealth target and the planned retirement age combine (ADR 0066): retire at whichever comes first, or only
 # once both have been reached.
 RETIREMENT_RULES = ("either", "both")
-# What becomes of an offset account on the home loan in retirement, from a couple's first retirement (ADR 0074): bills are
-# paid from it first, or it is kept against the loan and pays only when nothing else can.
+# What becomes of an offset account in retirement, from a couple's first retirement (ADR 0074): bills are paid from it
+# first, or it is kept against its loan and pays only when nothing else can.
 OFFSET_USES = ("spend", "keep")
+# The sections of a plan whose loan can have an offset account, with the field that holds what is owed (ADR 0076).
+OFFSET_LOANS = {"mortgage": "balance", "investment_property": "loan"}
 # Portfolios compared on the same market paths (ADR 0064): the plan's own and up to five others, each drawn in its
 # own colour. The plan's own is called ``plan.portfolio_name``.
 MAX_PORTFOLIOS = 6
@@ -102,10 +104,15 @@ def is_couple(plan: dict) -> bool:
     return bool(plan.get("partner", {}).get("included"))
 
 
+def offset_loans(plan: dict) -> tuple:
+    """The sections (``OFFSET_LOANS``) whose loan has an offset account in use, the home loan's first."""
+    return tuple(section for section, owed in OFFSET_LOANS.items() for loan in [plan.get(section, {})]
+                 if loan.get(owed, 0) > 0 and (loan.get("offset_balance", 0) > 0 or loan.get("offset_share", 0) > 0))
+
+
 def has_offset(plan: dict) -> bool:
-    """Whether the home loan has an offset account in use (ADR 0074)."""
-    loan = plan.get("mortgage", {})
-    return loan.get("balance", 0) > 0 and (loan.get("offset_balance", 0) > 0 or loan.get("offset_share", 0) > 0)
+    """Whether any loan has an offset account in use (ADRs 0074 and 0076)."""
+    return bool(offset_loans(plan))
 
 
 def holders(plan: dict) -> tuple:
@@ -296,7 +303,8 @@ def normalize_plan(raw: dict) -> dict:
                "home": {"value", "running_costs", "growth"},
                "investment_property": {"value", "weekly_rent", "loan", "growth", "interest_rate", "years",
                                        "interest_only_years", "running_costs", "losses_offset_salary",
-                                       "move_in_date", "owned_share"},
+                                       "move_in_date", "owned_share", "offset_balance", "offset_share",
+                                       "offset_in_retirement"},
                "partner": {"included", *OWN_FIELDS},
                "joint": {"investment_balance", "opening_cost_base", "opening_acquired", "weights", "rebalance",
                          "contribution_per_year", "saving_share"}}
@@ -410,11 +418,7 @@ def normalize_plan(raw: dict) -> dict:
                         "interest_rate": c.number(mortgage, "interest_rate", "mortgage", 0.06, low=0, high=0.3),
                         "years": c.number(mortgage, "years", "mortgage", 25.0, low=0.5, high=40),
                         "extra_share": c.number(mortgage, "extra_share", "mortgage", 0.0, low=0, high=1),
-                        # An offset account linked to the loan (ADR 0074): what is in it today, and the share of money
-                        # that would be invested outside super that goes into it instead.
-                        "offset_balance": c.number(mortgage, "offset_balance", "mortgage", 0.0, low=0, high=1e8),
-                        "offset_share": c.number(mortgage, "offset_share", "mortgage", 0.0, low=0, high=1),
-                        "offset_in_retirement": c.choice(mortgage, "offset_in_retirement", "mortgage", "spend", OFFSET_USES)}
+                        **_offset_account(c, mortgage, "mortgage")}
     if plan["mortgage"]["offset_share"] + plan["mortgage"]["extra_share"] > 1 + 1e-9:
         c.problems.append("mortgage.offset_share: with mortgage.extra_share it cannot be more than 1 (all of what would "
                           "be invested)")
@@ -447,8 +451,17 @@ def normalize_plan(raw: dict) -> dict:
         # A couple's: the share the first person owns; the partner owns the rest. One person owns all of it.
         "owned_share": c.number(investment, "owned_share", "investment_property", 0.5, low=0, high=1),
         # The day you move into it, or empty to keep it let for the whole run (ADR 0055).
-        "move_in_date": c.day(investment, "move_in_date", "investment_property", optional=True)}
+        "move_in_date": c.day(investment, "move_in_date", "investment_property", optional=True),
+        **_offset_account(c, investment, "investment_property")}
     estate = plan["investment_property"]
+    if estate["offset_balance"] > 0 and estate["loan"] == 0:
+        c.problems.append("investment_property.offset_balance: an offset account needs a loan (investment_property.loan)")
+    shared = sum(plan[section]["offset_share"] for section in offset_loans(plan))
+    if "investment_property" in offset_loans(plan) and plan["mortgage"]["balance"] > 0:
+        shared += plan["mortgage"]["extra_share"]
+        if shared > 1 + 1e-9:
+            c.problems.append("investment_property.offset_share: with mortgage.offset_share and mortgage.extra_share it cannot "
+                              "be more than 1 (all of what would be invested)")
     if estate["value"] == 0 and (estate["loan"] > 0 or estate["weekly_rent"] > 0):
         c.problems.append("investment_property.value: enter the property's value to model its rent and loan")
     if estate["loan"] > 0 and estate["interest_only_years"] >= estate["years"]:
@@ -557,6 +570,14 @@ def _own_super(c, super_, path, names, rebalance) -> dict:
             "rebalance": c.choice(super_, "rebalance", path, rebalance[0], rebalance),
             "total_super_balance_prior_30_june": c.number(super_, "total_super_balance_prior_30_june", path,
                                                           super_.get("balance", 0.0), low=0, high=1e9)}
+
+
+def _offset_account(c, loan, path) -> dict:
+    """An offset account linked to a loan (ADR 0074): what is in it today, the share of money that would be invested outside
+    super that goes into it instead, and what becomes of it in retirement."""
+    return {"offset_balance": c.number(loan, "offset_balance", path, 0.0, low=0, high=1e8),
+            "offset_share": c.number(loan, "offset_share", path, 0.0, low=0, high=1),
+            "offset_in_retirement": c.choice(loan, "offset_in_retirement", path, "spend", OFFSET_USES)}
 
 
 def _own_pension(c, pension, path) -> dict:
@@ -879,7 +900,9 @@ def build_inputs(plan: dict, *, market=None, returns=None):
     estate = plan["investment_property"]
     if estate["value"] > 0:
         loan = (Mortgage(estate["loan"], estate["interest_rate"], estate["years"], first_repayment,
-                         interest_only_years=estate["interest_only_years"]) if estate["loan"] > 0 else None)
+                         interest_only_years=estate["interest_only_years"], offset_balance=estate["offset_balance"],
+                         offset_share=estate["offset_share"], keep_offset=estate["offset_in_retirement"] == "keep")
+                if estate["loan"] > 0 else None)
         # Rent rises with CPI; 10% of it is lost to vacancy and management (ADR 0054).
         investment_property = InvestmentProperty(estate["value"], estate["weekly_rent"], loan, growth=estate["growth"],
                                                  running_costs=estate["running_costs"], rent_kept=RENT_KEPT,

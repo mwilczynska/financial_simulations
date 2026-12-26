@@ -17,8 +17,8 @@ import streamlit as st
 
 from financial_simulations.markets.calendar import observations_per_year
 from financial_simulations.retirement.couples import earner_count
-from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, accounts, called, has_offset, holders,
-                                                   is_are, is_couple, joint_used, people_names)
+from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, accounts, called, holders, is_are,
+                                                   is_couple, joint_used, offset_loans, people_names)
 from financial_simulations.retirement.real import year_deflator
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.age_pension import FORTNIGHTS, maximum_rate
@@ -267,11 +267,12 @@ def facts(run) -> dict:
                   "percent": f"{percent(spending['retirement_percent'])} of spendable wealth on "
                              + ("the day the second of you retires" if couple else "the retirement date")}
     estate, loan, home = plan["investment_property"], plan["mortgage"], plan["home"]
-    holdings = [f"a home loan of {money(loan['balance'])}" + (" with an offset account" if has_offset(plan) else "")
-                if loan["balance"] > 0 else "",
+    offset = {section: " with an offset account" for section in offset_loans(plan)}
+    holdings = [f"a home loan of {money(loan['balance'])}" + offset.get("mortgage", "") if loan["balance"] > 0 else "",
                 f"a home valued at {money(home['value'])}" if home["value"] > 0 else "",
                 (f"an investment property valued at {money(estate['value'])}"
-                 + (f" with {money(estate['loan'])} owed" if estate["loan"] > 0 else "")) if estate["value"] > 0 else "",
+                 + (f" with {money(estate['loan'])} owed" + offset.get("investment_property", "").replace("with", "and")
+                    if estate["loan"] > 0 else "")) if estate["value"] > 0 else "",
                 f"rent of {money(plan['person']['weekly_rent'])} a week" if plan["person"]["weekly_rent"] > 0 else ""]
     holdings = [item for item in holdings if item]
     yields = "\n".join(f"| {ticker} | {percent(market.income_yields[ticker], 2)} |" for ticker in plan["assets"])
@@ -563,7 +564,7 @@ LEDGER = r"""
 #### State and three measures of wealth
 
 The ledger runs in nominal Australian dollars on **every calendar day**. It holds cash $C$, which here includes any
-offset account on the home loan; every parcel bought outside
+offset account on a loan; every parcel bought outside
 super (ticker, units, cost base, purchase date); units in super accumulation and in the account-based pension; a unit
 price $P_a$ for each ticker, starting at 1; loans and property; and the tax year's running totals. From these:
 
@@ -590,7 +591,7 @@ The home is in neither measure. Spending strategies use $S$, because the model n
 | 7 | Fortnightly from age 67 | The Age Pension is assessed on the previous close and paid |
 | 8 | Seven business days after payday | The contribution reaches the fund, which deducts 15% tax and buys units |
 | 9 | First of the month | The month's spending falls due; rent and property costs likewise |
-| 10 | Trading days | Amounts due are paid, in order: loan repayments, housing costs, spending, tax. Then the pension's minimum instalment (month end), then spare cash goes to the home loan's offset account and extra repayments, as far as chosen, and the rest is invested |
+| 10 | Trading days | Amounts due are paid, in order: loan repayments, housing costs, spending, tax. Then the pension's minimum instalment (month end), then spare cash goes to the loans' offset accounts and extra repayments, as far as chosen, and the rest is invested |
 | 11 | 30 June | The year's income tax, fund tax and Division 296 are assessed |
 | 12 | Month end | Loans charge their accrued interest; property values grow |
 | 13 | Every day | The books must balance (below) |
@@ -645,7 +646,8 @@ and indices. A higher $y_a$ means more tax paid along the way and less deferred.
 Spending, tax and required repayments are each paid from the first source that has money:
 
 1. cash;
-2. an offset account on the home loan (last of all once someone has retired, if it is kept against the loan);
+2. an offset account on a loan, an investment property's before the home's (last of all once someone has retired, if it is
+   kept against the loan);
 3. extra repayments drawn back from the home loan (spending, tax and the home's costs only);
 4. sales of outside investments, in proportion to each ticker's value;
 5. a lump sum from super accumulation, once super is accessible;
@@ -925,7 +927,7 @@ repayment clears accrued interest first. The rate is fixed for the whole run and
 - **Home loan.** Its repayment is paid before spending. A chosen share of whatever would be invested outside super
   pays the loan down instead; those extra repayments can be drawn back to pay spending or tax before any investment
   is sold. Interest is not deductible. Total and spendable wealth are net of the loan.
-- **Offset account.** With $O$ in an account linked to the home loan, the day's interest is $\max(B - O,\ 0)\,i/365$, so
+- **Offset account.** With $O$ in an account linked to either loan, the day's interest is $\max(B - O,\ 0)\,i/365$, so
   the account saves $\min(B, O)\,i/365$ a day, which is not income. A chosen share $s$ of whatever would be invested
   outside super goes into it until $O$ equals what is owed; the rest is invested, and so is anything the shrinking loan
   no longer needs. While someone works, spare cash first puts back what bills took from the account, so $s$ is a share
@@ -933,7 +935,10 @@ repayment clears accrued interest first. The rate is fixed for the whole run and
   goes in. The account is part of cash: it is in both wealth measures and in the Age Pension's assets and deemed income.
   Until retirement (the first of a couple's) it pays any bill once cash runs out. From then on it goes on doing so, or it
   is kept against the loan and pays only when nothing else can, as the plan chooses.
-- **Investment loan.** It can have interest-only years, during which each repayment is $B\,i/26$. It has no redraw.
+- **Investment loan.** It can have interest-only years, during which each repayment is $B\,i/26$, or the interest charged when
+  it has an offset account. It has no redraw. Interest on it is deductible, so an account against it lowers the deduction by
+  what it saves: at a marginal rate $m$ the saving is worth $1 - m$ of the interest once the rent makes a profit or losses
+  offset other income. With an account on each loan, spare cash is shared out as chosen, and bills are paid from this one first.
 
 A missed repayment is a shortfall and stays on the loan.
 
@@ -1071,7 +1076,7 @@ COUPLE = r"""
 
 | Item | Whose |
 | --- | --- |
-| Cash and its buffer, spending, your home, its loan and any offset account | The household's. Interest on cash is taxed half to each of you |
+| Cash and its buffer, spending, your home and its loan, and any loan's offset account | The household's. Interest on cash is taxed half to each of you |
 | Pay, salary sacrifice, super, pension, tax return, Age Pension | Each person's own. Super's caps and balances are never pooled: each of you has a [[concessional]] concessional cap |
 | Outside investments | A portfolio in each name, and a joint one whose income and gains are taxed half to each of you. [[joint]] |
 | Investment property | Owned in shares ([[owned]]): rent, interest, costs and losses follow them; the cash is the household's |

@@ -77,7 +77,7 @@ Each day in the ledger (see the event order in [retirement-ledger.md](retirement
 1. **Interest** accrues, as above, on what the offset account did not cover at the previous close.
 2. **Repayment due.** On a repayment day while anything is owed, `P` is added to the amount due.
 3. **Required repayment.** On the first observation day on or after it falls due, the amount due, capped at what is
-   owed, is paid before spending. It goes through the needs waterfall: cash, the offset account, outside sales, then
+   owed, is paid before spending. It goes through the needs waterfall: cash, offset accounts, outside sales, then
    accessible super. It is never paid from the redraw. An unpaid part is recorded as a `shortfall` (event purpose `mortgage`) and stays
    on the loan. The next repayment is the normal amount, with no catch-up.
 4. **Spending and tax** are paid as before, with two more sources after cash. The **offset account** comes first. **Redraw**
@@ -240,7 +240,8 @@ different `extra_share` values compares the two.
 - **Redraw.** It pays only spending, tax and the home's costs. There is no interest-only period, refinancing or repayment
   holiday.
 - **Offset account.** It offsets the loan in full and has no fees or minimum. Everyday cash and the cash buffer stay outside
-  it and earn the cash interest rate. It never holds more than is owed, and an investment property's loan has none.
+  it and earn the cash interest rate. It never holds more than is owed. An investment property's loan can have an account of its
+  own ([investment-property.md](investment-property.md#the-loans-offset-account)).
 - **A couple's loan** is the household's: it is paid from shared cash and belongs to neither person's own figures
   ([couples](couples.md)).
 - **Not modelled:** paying the loan off from super at retirement; a sale or downsizing; debt recycling or deductible

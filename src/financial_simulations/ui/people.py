@@ -16,7 +16,7 @@ from financial_simulations.retirement.couples import (JOINT, OPENING, PEOPLE, PH
                                                       first_to_retire, life_events, own, owner_names, stage_summary)
 from financial_simulations.retirement.flows import OFFSET_ACCOUNT, median_retirement
 from financial_simulations.retirement.plan import (called, called_whose, has_target, holders, horizon, is_are, joint_used,
-                                                   people_names, retirement_window, whose)
+                                                   offset_loans, people_names, retirement_window, whose)
 from financial_simulations.rules.au.superannuation import age_on, birthday
 from financial_simulations.ui import charts
 from financial_simulations.ui.state import affected, compact, fit, plural, share, sticky_choice
@@ -261,7 +261,8 @@ def each_of_you_tab(run, d):
         with card("owners"):
             chart_title("Who holds what", "Median month-end balances: what each of you holds, joint investments and the "
                                           "household's cash"
-                                          + (" and offset account." if OFFSET_ACCOUNT in run.path_series else "."))
+                                          + ("." if OFFSET_ACCOUNT not in run.path_series else
+                                             " and offset accounts." if len(offset_loans(plan)) > 1 else " and offset account."))
             views = (charts.BY_PERSON, charts.BY_BOTH)
             view = st.segmented_control("Split", views, required=True, label_visibility="collapsed",
                                         key=sticky_choice("owner_view", views))

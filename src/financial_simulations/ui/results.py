@@ -11,7 +11,7 @@ from financial_simulations.retirement.couples import PEOPLE, named, own
 from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones, path_retirement
 from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes,
                                                        retirement_ages, state_shares, yearly_states)
-from financial_simulations.retirement.plan import (called_whose, has_offset, has_target, holders, is_are, is_couple,
+from financial_simulations.retirement.plan import (called_whose, has_target, holders, is_are, is_couple, offset_loans,
                                                    people_names, retirement_window)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.age_pension import maximum_rate
@@ -201,18 +201,24 @@ def spending_words(plan, date_words) -> tuple:
     return start, how, (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")
 
 
+LOANS = {"mortgage": "your home loan", "investment_property": "your investment loan"}
+
+
 def offset_words(plan):
-    """An offset account's place in the order that retirement's bills are paid from: before investments, or last."""
-    first = has_offset(plan) and plan["mortgage"].get("offset_in_retirement") != "keep"
-    return "the offset account on your home loan, then " if first else ""
+    """The offset accounts' place in the order that retirement's bills are paid from, for those that are spent: before
+    investments, the investment loan's first."""
+    spent = [section for section in reversed(offset_loans(plan)) if plan[section].get("offset_in_retirement") != "keep"]
+    return "".join(f"the offset account on {LOANS[section]}, then " for section in spent)
 
 
 def offset_kept(plan):
-    """What to add about an offset account that bills reach last, once someone has retired."""
-    if not has_offset(plan) or plan["mortgage"].get("offset_in_retirement") != "keep":
+    """What to add about offset accounts that bills reach last, once someone has retired."""
+    kept = [LOANS[section] for section in offset_loans(plan) if plan[section].get("offset_in_retirement") == "keep"]
+    if not kept:
         return ""
     return ((" From the day the first of you retires" if is_couple(plan) else " In retirement")
-            + " the offset account is kept against your home loan and pays only when nothing else can.")
+            + (f" the offset account is kept against {kept[0]} and pays" if len(kept) == 1 else
+               " the offset accounts are kept against your loans and pay") + " only when nothing else can.")
 
 
 def couple_strategy_text(plan):

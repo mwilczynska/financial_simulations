@@ -1,4 +1,5 @@
-"""An offset account linked to the home loan: the ledger, the plan, a run's results and the app (ADR 0074)."""
+"""An offset account linked to the home loan (ADR 0074) or an investment property's loan (ADR 0076): the ledger, the plan, a
+run's results and the app."""
 
 from dataclasses import replace
 from datetime import date
@@ -16,7 +17,7 @@ from financial_simulations.retirement.flows import account_flows, household_flow
 from financial_simulations.retirement.ledger import (Employment, InvestmentProperty, Mortgage, Parcel, Person, SpendingRule,
                                                      run_ledger, run_ledger_branches)
 from financial_simulations.retirement.plan import (PlanError, build_inputs, default_plan, has_offset, load_plan_text,
-                                                   normalize_plan, plan_to_toml)
+                                                   normalize_plan, offset_loans, plan_to_toml)
 
 import test_couple
 from test_ledger import YEARS, market, scenario_with
@@ -82,9 +83,7 @@ def test_the_account_and_extra_repayments_each_take_their_share():
     for wrong in ({"offset_share": 1.2}, {"offset_share": 0.6, "extra_share": 0.6}, {"offset_balance": -1.0}):
         with pytest.raises(ValueError):
             Mortgage(90000, 0.06, 25, "2026-07-02", **wrong)
-    with pytest.raises(ValueError, match="home loan only"):
-        InvestmentProperty(500000, 500, Mortgage(100000, 0.06, 25, "2026-07-02", offset_share=0.5))
-    with pytest.raises(ValueError, match="needs a home loan"):
+    with pytest.raises(ValueError, match="needs a loan"):
         run_ledger(market(), scenario_with(Person("1985-01-01"), mortgage=Mortgage(0, 0.06, 25, "2026-07-02", offset_balance=10.0)),
                    YEARS)
 
@@ -232,6 +231,135 @@ def test_a_couple_share_one_account_and_their_own_columns_still_add_up():
     assert "spending" in after[0] and after[1] <= {"mortgage", "above the loan"}
 
 
+# ------------------------------------------------------------------ an investment property's loan (ADR 0076)
+
+
+def landlord(seed=None, every_day=False, loan=None, home=None, prop=None, **changes):
+    """A year of someone earning $160,000 with a $750,000 property let at $650 a week and $500,000 owed on it."""
+    estate = InvestmentProperty(750000, 650, Mortgage(500000, 0.06, 25, "2026-07-02", **(loan or {})), **(prop or {}))
+    scenario = scenario_with(Person("1980-01-01", homeowner=home is not None), **{
+        "outside_cash": 20000, "employment": Employment(160000, "2026-07-02"), "annual_spending": 75000,
+        "payg_withholding": True, "investment_property": estate, "mortgage": home, **changes})
+    return ledger._run(market(seed=seed), scenario, YEARS, every_day=every_day)
+
+
+def test_interest_an_investment_loans_account_saves_is_not_deducted_either():
+    account = {"offset_share": 1.0, "offset_balance": 50000.0}
+    first = landlord(loan=account).daily.iloc[0]
+    assert first["property_interest"] == pytest.approx(450000 * 0.06 / 365)
+    assert first["property_interest_saved"] == first["interest_saved"] == pytest.approx(50000 * 0.06 / 365)
+    # Carried forward by default: the loss is smaller by the interest saved, and the salary's tax is as it was.
+    without, held = landlord(outside_cash=70000), landlord(loan=account)
+    saved = without.daily["property_interest"].sum() - held.daily["property_interest"].sum()
+    before, after = without.annual[0], held.annual[0]
+    assert saved > 3000 and before["rental_loss_carried_forward"] - after["rental_loss_carried_forward"] == pytest.approx(saved)
+    assert after["assessment"].taxable_income == before["assessment"].taxable_income
+    # Where losses reduce tax on the salary, the same saving costs its deduction: 37% and the 2% levy at this income.
+    geared = {"losses_offset_other_income": True}
+    without, held = landlord(outside_cash=70000, prop=geared), landlord(loan=account, prop=geared)
+    more_tax = held.annual[0]["assessment"].net_tax - without.annual[0]["assessment"].net_tax
+    assert more_tax == pytest.approx(0.39 * saved, abs=1.0)
+    assert held.daily["total"].iloc[-1] - without.daily["total"].iloc[-1] == pytest.approx(saved)  # the tax falls due later
+
+
+def test_an_interest_only_repayment_is_the_interest_charged():
+    result = landlord(loan={"offset_balance": 200000.0, "interest_only_years": 0.5}, outside_cash=0, annual_spending=0)
+    paid = moves(result, "property_loan_repayment")["amount"].tolist()
+    fortnight = 14 * 300000 * 0.06 / 365
+    assert paid[1:12] == pytest.approx([fortnight] * 11, rel=0.01) and paid[0] < fortnight / 5  # two days after the start
+    assert paid[13:] == pytest.approx([Mortgage(500000, 0.06, 25, "2026-07-02", interest_only_years=0.5).repayment] * 13)
+    # The principal is untouched until the annuity starts; the money saved stays the owner's.
+    assert result.daily.loc["2026-12-16", "property_loan"] == pytest.approx(500000, abs=fortnight)
+    covered = landlord(loan={"offset_balance": 500000.0, "interest_only_years": 1.0}, annual_spending=0, outside_cash=60000)
+    assert covered.daily["property_interest"].sum() == 0 and covered.daily["property_loan"].iloc[-1] == 500000
+
+
+def test_both_loans_accounts_take_their_shares_and_the_deductible_loans_pays_first():
+    home = Mortgage(200000, 0.06, 20, "2026-07-02", offset_share=0.6, offset_balance=5000.0)
+    result = landlord(loan={"offset_share": 0.4, "offset_balance": 5000.0}, home=home, outside_cash=0)
+    daily = result.daily
+    held = {"home": daily["offset_account"] - daily["property_offset"], "property": daily["property_offset"]}
+    grown = {name: values.iloc[-1] - 5000 for name, values in held.items()}
+    assert grown["home"] == pytest.approx(1.5 * grown["property"]) and grown["home"] > 2000  # 60 and 40 cents of each dollar
+    first = moves(result, "offset_withdrawal").iloc[0]
+    assert first["account"] == "property offset" and first["purpose"] in ("property_loan", "mortgage", "property_costs", "spending")
+    assert daily["interest_saved"].iloc[0] == pytest.approx(10000 * 0.06 / 365)
+    assert daily["property_interest_saved"].iloc[0] == pytest.approx(5000 * 0.06 / 365)
+    flows = account_flows(daily, result.events).groupby("Account")["AUD"].sum()
+    assert 5000 + flows["Offset account"] == pytest.approx(held["home"].iloc[-1])
+    assert 5000 + flows["Property loan's offset account"] == pytest.approx(held["property"].iloc[-1])
+    assert result.outstanding["offset_held"] + result.outstanding["property_offset_held"] == pytest.approx(
+        result.outstanding["offset_account"])
+    with pytest.raises(ValueError, match="cannot be more than all"):
+        landlord(loan={"offset_share": 0.5}, home=home)
+
+
+@pytest.mark.parametrize("terms", [
+    {"loan": {"offset_share": 0.6, "interest_only_years": 1.0}, "cash_interest": 0.03, "cash_buffer": 3000.0},
+    {"loan": {"offset_share": 0.4, "offset_balance": 9000.0},
+     "home": Mortgage(200000, 0.06, 20, "2026-07-02", offset_share=0.3, extra_share=0.3)},
+    {"loan": {"offset_share": 0.4}, "home": Mortgage(9000, 0.06, 20, "2026-07-02", offset_share=0.3),
+     "outside_contribution_per_payday": 150.0, "annual_spending": 40000},
+    {"loan": {"offset_share": 1.0, "offset_balance": 30000.0}, "prop": {"move_in": "2026-12-01"}},
+])
+def test_quiet_days_with_an_investment_loans_account(terms):
+    quick, full = (landlord(seed=11, every_day=each, **terms) for each in (False, True))
+    assert_frame_equal(quick.daily, full.daily)
+    assert_frame_equal(quick.events, full.events)
+    for _, year in household_flows(quick.daily).groupby("FY ending"):
+        assert year["AUD"].sum() == pytest.approx(year["Net change"].iloc[0], abs=1e-4)
+
+
+def test_beside_a_fixed_contribution_the_home_loans_account_fills_first():
+    result = landlord(loan={"offset_share": 0.4}, home=Mortgage(9000, 0.06, 20, "2026-07-02", offset_share=0.3),
+                      outside_contribution_per_payday=150.0, annual_spending=40000, cash_buffer=5000.0)
+    daily = result.daily
+    first = daily.index[daily["property_offset"] > 0][0]
+    before = daily.loc[daily.index < first]
+    assert (before["offset_account"] < before["mortgage"] + 1e-6).all()
+    assert daily["offset_account"].iloc[-1] - daily["property_offset"].iloc[-1] == pytest.approx(daily["mortgage"].iloc[-1])
+    assert daily["property_offset"].iloc[-1] > 5000
+
+
+def test_moving_in_takes_the_account_along_as_the_home_loans():
+    result = landlord(loan={"offset_balance": 100000.0, "offset_share": 1.0}, prop={"move_in": "2026-12-01"})
+    before, after = (result.daily.loc[day] for day in ("2026-11-30", "2026-12-01"))
+    assert before["property_offset"] == before["offset_account"] > 90000 and after["property_offset"] == 0 < after["offset_account"]
+    assert after["mortgage"] > 480000 and after["property_loan"] == 0
+    # Interest is still charged on the difference, and from now on it is not deducted.
+    assert after["mortgage_interest"] == pytest.approx((before["property_loan"] - before["offset_account"]) * 0.06 / 365, rel=1e-3)
+    assert result.daily.loc["2026-12-01":, "property_interest"].sum() == 0
+    assert result.annual[0]["property_interest"] == pytest.approx(result.daily["property_interest"].sum())
+    assert set(moves(result, "offset_deposit")["account"]) == {"property offset"}  # the same account before and after
+
+
+def test_the_age_pension_counts_rent_less_the_interest_charged():
+    def first_payment(balance):
+        prop = InvestmentProperty(750000, 650, Mortgage(200000, 0.06, 10, "2026-07-01", offset_balance=balance, keep_offset=True))
+        scenario = scenario_with(Person("1958-06-01", retirement_date="2020-01-01", homeowner=True), annual_spending=0,
+                                 outside_cash=150000.0 - balance, cash_buffer=150000.0, age_pension=True, investment_property=prop)
+        result = run_ledger(market(), scenario, YEARS)
+        return moves(result, "age_pension").iloc[0], result.daily
+    (plain, _), (held, daily) = first_payment(0.0), first_payment(100000.0)
+    before = daily.loc[pd.Timestamp(held["date"]) - pd.Timedelta(days=1)]
+    # The same money is a financial asset either way; net rent is higher by the interest the account saves.
+    assert held["assessed_assets"] == pytest.approx(plain["assessed_assets"], abs=2000)
+    assert held["assessed_income"] - plain["assessed_income"] == pytest.approx(before["property_offset"] * 0.06 / 26, rel=0.02)
+
+
+def test_the_ledger_picture_stacks_the_account_next_to_cash(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+
+    from financial_simulations.reporting.ledger import write_ledger_report
+
+    drawn = []
+    monkeypatch.setattr(Figure, "savefig", lambda figure, *args, **kwargs: drawn.append(figure))
+    for loan in ({}, {"offset_share": 1.0}):
+        write_ledger_report(landlord(loan=loan), tmp_path, "Synthetic ledger")
+    plain, held = ([text.get_text() for text in figure.axes[0].get_legend().get_texts()] for figure in drawn)
+    assert held == [plain[0], "Offset account", *plain[1:]]
+
+
 # ------------------------------------------------------------------ the plan and a run
 
 
@@ -263,6 +391,57 @@ def test_the_plan_checks_its_offset_account_round_trips_and_builds_it(plan_marke
                              ({"offset_in_retirement": "sell"}, "mortgage.offset_in_retirement")):
         with pytest.raises(PlanError, match=problem):
             offset_plan(**changes)
+
+
+def rental(**estate):
+    """Changes to a plan's investment property: $700,000 let at $620 a week, with $400,000 owed."""
+    return {"value": 700000.0, "weekly_rent": 620.0, "loan": 400000.0, **estate}
+
+
+def test_the_plan_checks_and_builds_an_investment_loans_account(plan_market):
+    plan = offset_plan(offset_share=0.5, extra_share=0.2)
+    plan["investment_property"].update(rental(offset_balance=30000.0, offset_share=0.3, offset_in_retirement="keep"))
+    plan = normalize_plan(plan)
+    assert offset_loans(plan) == ("mortgage", "investment_property") and load_plan_text(plan_to_toml(plan)) == plan
+    loan = build_inputs(plan, market=plan_market)[1].investment_property.loan
+    assert (loan.offset_balance, loan.offset_share, loan.keep_offset, loan.extra_share) == (30000.0, 0.3, True, 0.0)
+    plan["investment_property"]["offset_share"] = 0.4
+    with pytest.raises(PlanError, match="investment_property.offset_share: with mortgage.offset_share"):
+        normalize_plan(plan)
+    plan["mortgage"].update(balance=0.0, offset_balance=0.0)  # without a home loan its shares do not count
+    assert offset_loans(normalize_plan(plan)) == ("investment_property",)
+    plan["investment_property"].update(loan=0.0)
+    with pytest.raises(PlanError, match="investment_property.offset_balance: an offset account needs a loan"):
+        normalize_plan(plan)
+
+
+@pytest.mark.parametrize("home_loan", [0.0, 45000.0])
+def test_a_run_follows_each_loan_and_its_account(plan_market, home_loan):
+    from financial_simulations.retirement.run_plan import run_plan
+
+    plan = offset_plan(balance=home_loan, offset_balance=0.0, offset_share=0.5 if home_loan else 0.0)
+    plan["investment_property"].update(rental(loan=60000.0, offset_balance=20000.0, offset_share=0.5))
+    if not home_loan:  # they rent, and move into the property before the account covers its loan
+        plan["investment_property"].update(offset_share=1.0, offset_in_retirement="keep", move_in_date="2026-12-01")
+        plan["person"].update(homeowner=False, weekly_rent=400.0)
+    run = run_plan(normalize_plan(plan), None, market=plan_market, workers=1)
+    outcomes, series, annual = run.retirement_paths, run.path_series, run.retirement_annual
+    assert (outcomes["Interest saved by property offset"] > 0).all() and (outcomes["Property loan fully offset"] != "").any()
+    assert ("Interest saved by offset" in outcomes) == bool(home_loan)  # a home loan's own columns, only for its own account
+    for whole, part in (("Interest saved by property offset",) * 2, ("Property loan interest",) * 2):
+        assert annual.groupby("Path")[whole].sum().to_numpy() == pytest.approx(outcomes.set_index("Path")[part].to_numpy())
+    np.testing.assert_allclose(series["Outside super"] + series["Super and pension"] - series["Mortgage owed"],
+                               series["Spendable wealth"], rtol=1e-9)
+    if home_loan:
+        assert series["Property loan's offset account"].max() > 20000
+        assert (series["Offset account"] >= series["Property loan's offset account"] - 1e-6).all()
+    else:
+        # The loan is owed as an investment loan and then as the home loan, with interest and the account in one story.
+        moved = series.loc[pd.to_datetime(series["Date"]) >= "2026-12-01"]
+        assert moved["Property loan's offset account"].max() == 0 < moved["Offset account"].max()
+        interest = outcomes["Investment loan interest"] + outcomes["Mortgage interest"]
+        np.testing.assert_allclose(outcomes["Property loan interest"], interest)
+        assert (outcomes["Mortgage interest"] > 0).all() and (outcomes["Property loan fully offset"] > "2026-12-01").all()
 
 
 def test_a_run_reports_the_account_and_saves_it(tmp_path, plan_market):
@@ -339,3 +518,31 @@ def test_the_plan_page_offers_an_offset_account(tmp_path, monkeypatch, processed
     app.checkbox(key="offset_on__0").uncheck()
     loan, _ = run()
     assert loan["offset_balance"] == loan["offset_share"] == 0 and not has_offset(app.session_state.plan)
+    # The investment property's loan has its own account (ADR 0076). The shares of both loans add up to no more than all.
+    app.radio(key="saving__0").set_value("surplus")
+    app.number_input(key="property_value__0").set_value(700000.0).run()
+    app.number_input(key="property_loan__0").set_value(450000.0).run()
+    app.checkbox(key="property_offset_on__0").check()
+    _, captions = run()
+    estate = app.session_state.plan["investment_property"]
+    assert estate["offset_share"] == pytest.approx(0.9) and app.session_state.plan["mortgage"]["extra_share"] == pytest.approx(0.1)
+    assert "10 cents off the home loan, 90 cents into the investment loan's offset account." in captions
+    app.checkbox(key="offset_on__0").check()
+    run()  # the property's 90% leaves the home loan's account the rest, and nothing for extra repayments
+    assert app.session_state.plan["mortgage"]["offset_share"] == pytest.approx(0.1)
+    app.slider(key="property_offset_share__0").set_value(30)
+    app.number_input(key="property_offset_balance__0").set_value(12000.0)
+    app.number_input(key="property_rent__0").set_value(1200.0)
+    _, captions = run()  # both cards and the summary above them count the change at once
+    assert "10% of this goes into the home loan's offset account and 30% of this goes into the investment loan's" in captions
+    assert captions.count("10 cents into the home loan's offset account, 30 cents into the investment loan's") == 2
+    assert app.slider(key="offset_share__0").max == 70 and "Investment loan: about" in captions
+    app.radio(key="saving__0").set_value("fixed")
+    run()  # the Investments tab comes after the cards, so they hear of it on the next one
+    run()
+    shares = [app.session_state.plan[section]["offset_share"] for section in ("mortgage", "investment_property")]
+    assert min(shares) > 0 and sum(shares) <= 1
+    # Taking the property away takes its loan and account with it, so nothing left behind stops a run.
+    app.number_input(key="property_value__0").set_value(0.0)
+    run()
+    assert offset_loans(app.session_state.plan) == ("mortgage",) and estate["loan"] == estate["weekly_rent"] == 0

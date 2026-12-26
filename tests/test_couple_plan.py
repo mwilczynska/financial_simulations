@@ -325,6 +325,11 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     app.number_input(key="spend_between__0").set_value(90000.0)
     app.number_input(key="mortgage_balance__0").set_value(60000.0).run()  # with an offset account (ADR 0074)
     app.checkbox(key="offset_on__0").check()
+    # and an investment property whose loan has one too (ADR 0076), with money in it today and nothing new going in.
+    app.number_input(key="property_value__0").set_value(500000.0).run()
+    app.number_input(key="property_loan__0").set_value(120000.0).run()
+    app.checkbox(key="property_offset_on__0").check().run()
+    app.number_input(key="property_offset_balance__0").set_value(15000.0)
     app.number_input(key="years__0").set_value(20)
     app.number_input(key="paths__0").set_value(16)
     app.number_input(key="retirement_paths__0").set_value(3).run()
@@ -340,10 +345,12 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     assert [tab.label for tab in app.tabs] == ["Wealth", "Risk over time", "Spending", "Age Pension", "Money in and out",
                                                "Each of you", "Tables"]
     assert any("Alex retired, Sam working" in html.value and "Both retired" in html.value for html in app.get("html"))
-    # The home loan and how much of it the offset account covers, with the figures by year.
-    tiles = {metric.label: metric.value for metric in app.metric}
-    assert tiles["First fully covered"][-4:].isdigit()  # a month and year
-    assert "Interest saved" in tiles and any("In the offset account at 30 June" in table.value for table in app.dataframe)
+    # Each loan and how much of it its offset account covers, with the figures by year.
+    tiles = [(metric.label, metric.value) for metric in app.metric]
+    covered = [value for label, value in tiles if label == "First fully covered"]
+    assert len(covered) == 2 and covered[0][-4:].isdigit()  # a month and year for the home loan
+    assert [label for label, _ in tiles].count("Interest saved") == 2
+    assert sum("In the offset account at 30 June" in table.value for table in app.dataframe) == 2
     app.session_state["outcome_tabs__0"] = "Each of you"
     app.run()
     assert not app.exception
@@ -380,7 +387,8 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
         app.run()
         assert not app.exception, tab
         if widget == "moves_owner__0":
-            assert any("Offset account" in text.value for text in app.markdown)
+            assert {"**Home loan's offset account** (shared)", "**Property loan's offset account** (shared)"} <= {
+                text.value for text in app.markdown}
         if widget:
             app.session_state[widget] = "Sam"
             app.run()

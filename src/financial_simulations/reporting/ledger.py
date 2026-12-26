@@ -16,6 +16,8 @@ import numpy as np
 
 ACCOUNTS = (("cash", "Outside cash", "#9a8a2e"), ("outside_investments", "Outside investments", "#126a63"),
             ("accumulation", "Super accumulation", "#386a98"), ("pension", "Account-based pension", "#8363a0"))
+# Money in the loans' offset accounts, next to cash, when a loan has one (ADRs 0074 and 0076).
+OFFSET = ("offset_account", "Offset account", "#dcbf5a")
 
 
 def _annual_rows(result):
@@ -46,9 +48,10 @@ def write_ledger_report(result, output, title, manifest=None):
                   "sampled AUD returns" if market.get("currency") == "AUD" else "sampled USD returns used as AUD proxy")
         figure.text(0.035, 0.925, f"Daily account balances (AUD, nominal) | {source} | tax liabilities settle after 30 June",
                     color="#536369")
-        stack = np.vstack([daily[column].to_numpy() for column, _, _ in ACCOUNTS])
-        top.stackplot(daily.index, stack, labels=[label for _, label, _ in ACCOUNTS],
-                      colors=[color for _, _, color in ACCOUNTS], alpha=0.9)
+        accounts = (ACCOUNTS[0], OFFSET, *ACCOUNTS[1:]) if OFFSET[0] in daily else ACCOUNTS
+        stack = np.vstack([daily[column].to_numpy() for column, _, _ in accounts])
+        top.stackplot(daily.index, stack, labels=[label for _, label, _ in accounts],
+                      colors=[color for _, _, color in accounts], alpha=0.9)
         accessible = daily.index[daily["super_accessible"].to_numpy()]
         if len(accessible):
             top.axvline(accessible[0], color="#8c5144", linestyle="--", linewidth=1)
@@ -61,7 +64,7 @@ def write_ledger_report(result, output, title, manifest=None):
         top.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
         top.set_xlim(daily.index[0], daily.index[-1])
         top.set_ylabel("Balance")
-        top.legend(loc="upper left", ncol=4, frameon=False, fontsize=8, bbox_to_anchor=(0, 1.12))
+        top.legend(loc="upper left", ncol=len(accounts), frameon=False, fontsize=8, bbox_to_anchor=(0, 1.12))
         columns = (("salary", "Salary (cash)", "#126a63", 1), ("employer_contributions", "Concessional contributions", "#386a98", 1),
                    ("pension_payments", "Pension payments", "#8363a0", 1), ("lump_sums", "Super lump sums", "#5b6770", 1),
                    ("spending_paid", "Spending paid", "#b76a42", -1), ("shortfall", "Spending shortfall", "#8c2f2f", -1))

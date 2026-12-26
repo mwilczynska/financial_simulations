@@ -2,7 +2,8 @@
 
 Date: 2026-11-13.
 
-Status: accepted; implemented and tested.
+Status: accepted; implemented and tested. [ADR 0076](0076-offset-account-on-an-investment-loan.md) adds an offset account to its
+loan.
 
 ## Context
 

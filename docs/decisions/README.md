@@ -82,6 +82,7 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0073](0073-choose-workers-by-load-and-cheaper-sales.md) | 2026-12-24 | Accepted; implemented and tested; replaces the automatic worker count of 0042 | Runs use half of the processor threads other programs leave free, hand out one job per worker at a time, and sell parcels with less overhead and the same numbers |
 | [0074](0074-offset-account-on-the-home-loan.md) | 2026-12-26 | Accepted; implemented and tested; extends 0052 | An offset account on the home loan takes a chosen share of what would be invested, until it holds as much as is owed; interest is charged on the rest, and in retirement the account is spent first or kept against the loan |
 | [0075](0075-every-split-of-a-couples-wealth.md) | 2026-12-26 | Accepted; implemented and tested; adds to 0072 | A couple's wealth can also be stacked by person and account at once: each person's investments, super and pension, joint investments, shared cash and an offset account |
+| [0076](0076-offset-account-on-an-investment-loan.md) | 2026-12-26 | Accepted; implemented and tested; extends 0054 and 0074 | An investment property's loan can have an offset account as well: the interest saved is a deduction lost, interest-only repayments fall with the interest, and with an account on each loan bills are paid from this one first |
 
 ## When to write a record
 

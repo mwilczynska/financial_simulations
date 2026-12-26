@@ -15,7 +15,7 @@ import pandas as pd
 from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_COLOURS, NET_COLOUR, OFFSET_COLOUR,
                                                      PHASE_COLOURS, RETIREMENT_COLOURS, TIER_COLOURS, portfolio_palette)
 from financial_simulations.retirement.couples import PEOPLE, PHASES, life_events, named, own, stage_summary
-from financial_simulations.retirement.flows import (OFFSET_ACCOUNT, account_flows, fold_taxes, household_flows,
+from financial_simulations.retirement.flows import (OFFSET_ACCOUNTS, account_flows, fold_taxes, household_flows,
                                                     median_retirement, milestones, path_retirement)
 from financial_simulations.retirement.plan import (has_target, holders, is_couple, people_names, retirement_window)
 from financial_simulations.retirement.real import real_daily, real_events
@@ -187,7 +187,8 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         if added.abs().max() > 1e-6:
             ax.plot(years, added, color=ADDED_COLOUR, linestyle="--", marker="s", markersize=4, linewidth=1.6,
                     label="Added to outside investments (transfer)")
-        kept = moves.loc[moves["Account"] == OFFSET_ACCOUNT].groupby("FY ending")["AUD"].sum().reindex(years, fill_value=0)
+        kept = moves.loc[moves["Account"].isin(OFFSET_ACCOUNTS.values())]
+        kept = kept.groupby("FY ending")["AUD"].sum().reindex(years, fill_value=0)
         if kept.abs().max() > 1e-6:
             ax.plot(years, kept, color=OFFSET_COLOUR[1], linestyle="--", marker="s", markersize=4, linewidth=1.6,
                     label="Added to offset account, net (transfer)")

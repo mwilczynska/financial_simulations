@@ -223,6 +223,8 @@ includes the property's equity (`property_value` less `property_loan`).
 `spendable`, which excludes the property's equity, is the wealth every spending
 rule uses. Rent is an inflow in the assets identity, and costs and principal
 repaid are outflows; the property loan and the value reconcile separately.
+Its loan can have an offset account too, which pays bills before the home
+loan's does ([ADR 0076](../decisions/0076-offset-account-on-an-investment-loan.md)).
 Details are in [investment-property.md](investment-property.md)
 ([ADR 0054](../decisions/0054-investment-property-in-the-ledger.md)).
 
@@ -353,7 +355,8 @@ For a couple, `daily` also has each person's part of nine flows and three balanc
 both retirement dates and `couple_retired`, the day the household retires.
 
 `write_ledger_report` writes `daily.csv`, `events.csv`, `annual.json` (with
-the rule-set hash and assumptions) and `ledger.png` directly from Python.
+the rule-set hash and assumptions) and `ledger.png` directly from Python. The picture stacks the daily balances of cash, any
+offset accounts, outside investments and super.
 
 ## Parcel selection
 
@@ -452,4 +455,4 @@ bring-forward counted once per dollar and the age-75 acceptance deadline (ADR 00
 starting credit, and order-independent distributions (ADR 0038). 2026-11-13, home loan, with total wealth net
 of it (ADR 0052); investment property, with spending rules on spendable wealth (ADR 0054); home value, rent paid and moving in (ADR 0055).
 2026-12-24, couples (ADR 0070), and sales with less overhead (ADR 0073). 2026-12-26, an offset account on the home
-loan (ADR 0074).
+loan (ADR 0074) or an investment property's loan (ADR 0076).

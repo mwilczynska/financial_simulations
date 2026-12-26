@@ -9,11 +9,11 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import (BLUE, INK, MAGENTA, MORTGAGE_COLOUR, OFFSET_COVERED,
                                                      RETIREMENT_COLOURS, SURFACE, TIER_COLOURS, YELLOW)
-from financial_simulations.retirement.paths import OFFSET, OPTIONAL_SERIES
+from financial_simulations.retirement.paths import OFFSET, OPTIONAL_SERIES, PROPERTY_OFFSET
 from financial_simulations.retirement.outcomes import (BAND_NAMES, FULL_RATE_SHARE, TIERS, band_width,
                                                        ending_percentiles, group_spending, retired_by_age,
                                                        retirement_bands, retirement_kinds, tier_shares)
-from financial_simulations.retirement.plan import has_offset, is_couple
+from financial_simulations.retirement.plan import is_couple, offset_loans
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts, people
@@ -260,9 +260,9 @@ def wealth_tab(run):
             return (bands_all.loc[bands_all["Series"] == name].select_dtypes("number").to_numpy() > 0.005).any()
 
         # Spendable wealth differs from total wealth only with an investment property.
-        # The home you moved into is already in the Home value band.
+        # The home you moved into is already in the Home value band, and each loan's account in Offset account.
         names = once(("band_names", id(run)), lambda: [
-            n for n in dict.fromkeys(bands_all["Series"]) if n != "Home you moved into"
+            n for n in dict.fromkeys(bands_all["Series"]) if n not in ("Home you moved into", PROPERTY_OFFSET)
             and (n not in OPTIONAL_SERIES or present("Investment property" if n == "Spendable wealth" else n))])
         chart_title("Range of outcomes", "Median, middle half and 90% of paths at each month end.")
         left, right = st.columns([4, 1], vertical_alignment="center")
@@ -281,19 +281,38 @@ def wealth_tab(run):
                 + ("The axis is logarithmic above \\$1,000 and linear below, so \\$0 can be shown and a very high upper "
                    "tail does not flatten the median. " if wide else "")
                 + "Total wealth includes super that may not yet be accessible.")
-    if has_offset(run.plan) and run.path_series is not None and OFFSET in run.path_series:
-        loan_card(run, d)
+    if run.path_series is not None and OFFSET in run.path_series:
+        for section in offset_loans(run.plan):
+            loan_card(run, d, section)
 
 
-# What is owed on the home loan, in the two parts an offset account splits it into, from the bottom of the chart.
+# What is owed on a loan, in the two parts an offset account splits it into, from the bottom of the chart.
 LOAN_PARTS = {"Covered by the offset account": OFFSET_COVERED, "Charged interest": MORTGAGE_COLOUR[1]}
+# Each loan's columns among the paths' outcomes: the day the account first covers it, the day it is repaid, the interest charged
+# and the interest saved. The last two are the yearly table's columns as well.
+LOAN_COLUMNS = {
+    "mortgage": ("Mortgage fully offset", "Mortgage paid off", "Mortgage interest", "Interest saved by offset"),
+    "investment_property": ("Property loan fully offset", "Property loan repaid", "Property loan interest",
+                            "Interest saved by property offset")}
 
 
-def loan_months(series):
-    """Medians at each month end of what is owed on the home loan, what its offset account holds and what interest is
-    charged on, up to half a year after the median path has repaid it."""
-    owed, held = series["Mortgage owed"], series[OFFSET]
-    middle = pd.DataFrame({"Date": series["Date"], "Owed": owed, "Held": held, "Charged": (owed - held).clip(lower=0.0)})
+def loan_balances(run, section):
+    """What each path owes on a loan and holds in its offset account at each month end. Without a home loan of its own a
+    household can only come to have one by moving into the investment property, so that loan is followed through the move."""
+    series = run.path_series
+    if section == "mortgage":
+        owed, held = series["Mortgage owed"], series[OFFSET] - (series[PROPERTY_OFFSET] if PROPERTY_OFFSET in series else 0.0)
+    elif run.plan["mortgage"]["balance"] > 0:
+        owed, held = series["Investment loan owed"], series[PROPERTY_OFFSET]
+    else:
+        owed, held = series["Investment loan owed"] + series["Mortgage owed"], series[OFFSET]
+    return pd.DataFrame({"Path": series["Path"], "Date": series["Date"], "Owed": owed, "Held": held})
+
+
+def loan_months(balances):
+    """Medians at each month end of what is owed on a loan, what its offset account holds and what interest is charged on,
+    up to half a year after the median path has repaid it."""
+    middle = balances.assign(Charged=(balances["Owed"] - balances["Held"]).clip(lower=0.0)).drop(columns="Path")
     middle = middle.groupby("Date").median()
     owing = middle.index[middle["Owed"] > 0.5]
     if len(owing):
@@ -302,14 +321,14 @@ def loan_months(series):
 
 
 def loan_chart(months):
-    """What is owed on the home loan, stacked by whether the offset account covers it."""
+    """What is owed on a loan, stacked by whether its offset account covers it."""
     long = pd.concat([months.assign(Part=part, Amount=months[column], order=i)
                       for i, (part, column) in enumerate(zip(LOAN_PARTS, ("Covered", "Charged")))], ignore_index=True)
     long = charts.add_age(long)
     money = lambda column, title: alt.Tooltip(f"{column}:Q", title=title, format="$,.0f")
     return charts.zoomable(alt.Chart(long).mark_area(stroke=SURFACE, strokeWidth=1).encode(
         x=alt.X("Date:T", title=None, axis=charts.year_axis(long)),
-        y=alt.Y("Amount:Q", stack="zero", title="Owed on the home loan, today's dollars", axis=charts.money_axis()),
+        y=alt.Y("Amount:Q", stack="zero", title="Owed on the loan, today's dollars", axis=charts.money_axis()),
         color=alt.Color("Part:N", sort=list(LOAN_PARTS), legend=alt.Legend(title=None, orient="top", symbolType="square"),
                         scale=alt.Scale(domain=list(LOAN_PARTS), range=list(LOAN_PARTS.values()))),
         order=alt.Order("order:Q"),
@@ -317,14 +336,15 @@ def loan_chart(months):
                  money("Held", "In the offset account"), money("Charged", "Charged interest on")]).properties(height=MEDIUM - 60))
 
 
-def loan_years(run, d):
-    """The loan and its offset account by financial year, medians across paths, while anything is owed."""
-    series = run.path_series.loc[run.path_series["Path"].isin(d.outcomes["Path"]), ["Date", "Mortgage owed", OFFSET]]
-    dates = pd.DatetimeIndex(series["Date"])
-    ends = series.assign(**{"FY ending": np.asarray(dates.year + (dates.month >= 7))})
+def loan_years(run, d, section):
+    """A loan and its offset account by financial year, medians across paths, while anything is owed."""
+    balances = loan_balances(run, section)
+    balances = balances.loc[balances["Path"].isin(d.outcomes["Path"])]
+    dates = pd.DatetimeIndex(balances["Date"])
+    ends = balances.assign(**{"FY ending": np.asarray(dates.year + (dates.month >= 7))})
     ends = ends.loc[np.asarray((dates.month == 6) | (dates == dates.max()))]
-    table = ends.groupby("FY ending")[["Mortgage owed", OFFSET]].median().join(
-        d.annual.groupby("FY ending")[["Mortgage interest", "Interest saved by offset"]].median(), how="inner")
+    table = ends.groupby("FY ending")[["Owed", "Held"]].median().join(
+        d.annual.groupby("FY ending")[list(LOAN_COLUMNS[section][2:])].median(), how="inner")
     owing = table.index[(table > 0.5).any(axis=1)]
     table = table.loc[table.index <= owing[-1]] if len(owing) else table.iloc[:1]
     years = [charts.period(year) for year in table.index]
@@ -338,14 +358,17 @@ def middle_date(days):
     return (f"{found.iloc[(len(found) - 1) // 2]:%b %Y}" if len(found) else "–"), len(found) / max(len(days), 1)
 
 
-def loan_card(run, d):
-    """How far the offset account covers the home loan, and what that saves (ADR 0074)."""
-    outcomes, until = d.outcomes, f"{d.end:%B %Y}"
-    covered, reach = middle_date(outcomes["Mortgage fully offset"])
-    repaid, repay = middle_date(outcomes["Mortgage paid off"])
-    with card("loan"):
-        chart_title("Your home loan and its offset account",
-                    "Interest is charged only on what the account does not cover. Medians across paths, today's dollars.")
+def loan_card(run, d, section):
+    """How far an offset account covers its loan, and what that saves (ADRs 0074 and 0076)."""
+    outcomes, until, terms, home = d.outcomes, f"{d.end:%B %Y}", run.plan[section], section == "mortgage"
+    covered_on, repaid_on, charged, saved = LOAN_COLUMNS[section]
+    covered, reach = middle_date(outcomes[covered_on])
+    repaid, repay = middle_date(outcomes[repaid_on])
+    moving = None if home or not terms["move_in_date"] else date.fromisoformat(terms["move_in_date"])
+    with card(f"loan_{section}"):
+        chart_title("Your home loan and its offset account" if home else "Your investment loan and its offset account",
+                    "Interest is charged only on what the account does not cover. Medians across paths, today's dollars."
+                    + (f" From {moving:%d %B %Y} it is your home loan." if moving else ""))
         a, b, c, e = st.columns(4)
         a.metric("First fully covered", covered,
                  help=(f"The first day the account holds all that is owed, or the loan is repaid: the median among the "
@@ -354,30 +377,41 @@ def loan_card(run, d):
         b.metric("Loan repaid", repaid,
                  help=(f"The first day nothing is owed: the median among the {share(repay, 0)} of paths where that happens "
                        f"before {until}.") if repay else f"On no path is the loan repaid before {until}.")
-        c.metric("Interest charged", compact(float(outcomes["Mortgage interest"].median())),
-                 help="All the interest on the home loan over the plan; the median path.")
-        e.metric("Interest saved", compact(float(outcomes["Interest saved by offset"].median())),
-                 help="The interest that money in the account kept off the loan, added up day by day; the median path. It is "
-                      "not income, so there is no tax on it.")
-        draw_once(("loan", id(run)), lambda: loan_chart(loan_months(run.path_series)))
+        c.metric("Interest charged", compact(float(outcomes[charged].median())),
+                 help="All the interest on the loan over the plan; the median path.")
+        e.metric("Interest saved", compact(float(outcomes[saved].median())),
+                 help="The interest that money in the account kept off the loan, added up day by day; the median path. "
+                      + ("It is not income, so there is no tax on it." if home else
+                         "While the property is let it would have been a tax deduction, so part of it goes in tax. That tax is "
+                         "in all your results, but this figure is before it."))
+        draw_once(("loan", id(run), section), lambda: loan_chart(loan_months(loan_balances(run, section))))
         with st.expander("The same figures by year", icon=":material/table:"):
-            table = once(("loan_years", id(run)), lambda: loan_years(run, d))
+            table = once(("loan_years", id(run), section), lambda: loan_years(run, d, section))
             st.dataframe(table, hide_index=True, width="stretch", height=fit(table, 12), column_config={
                 "Year": st.column_config.TextColumn("Year (1 July – 30 June)", pinned=True),
                 **{column: money_column(column) for column in table.columns if column != "Year"}})
         explain("The full height is what you owe. Money in the offset account matches the gold part, so no interest is charged "
-                "on it; interest is charged on the red part. The required repayment stays the same, so the less interest there "
+                "on it; interest is charged on the red part. "
+                + ("While repayments cover only the interest, they fall with it. After that the" if terms.get("interest_only_years")
+                   else "The") + " required repayment stays the same, so the less interest there "
                 "is, the more of each repayment comes off the loan.\n\n"
                 "The money in the account stays yours and counts in your wealth. "
                 + (("From the day the first of you retires" if d.couple else "In retirement")
                    + " it is kept against the loan: bills are paid from investments and then super, and from the account only "
                    "when nothing else is left."
-                   if run.plan["mortgage"]["offset_in_retirement"] == "keep" else
+                   if terms["offset_in_retirement"] == "keep" else
                    "It pays bills as soon as cash runs out, before any investment is sold. In retirement it is therefore spent "
                    "first, and interest starts again on what it no longer covers. The Plan page can keep it against the loan "
                    "instead.") + "\n\n"
                 "**Is it better than investing?** Money in the account earns the loan's rate, "
-                f"{run.plan['mortgage']['interest_rate']:.2%} a year, for certain and free of tax. Investments may earn more or "
+                f"{terms['interest_rate']:.2%} a year, for certain and "
+                + ("free of tax." if home else
+                   "without paying tax on it as income. But the interest it saves is no longer a deduction from the rent, so after "
+                   "tax it is worth less than the same money against a home loan at that rate"
+                   + (", until you move in." if moving else ".")
+                   + ("" if terms["losses_offset_salary"] else " While the rent makes a loss the effect comes later, because the "
+                      "loss carried forward is smaller."))
+                + " Investments may earn more or "
                 "less. To compare them, set the account's share to 0% on the Plan page and run again: the market paths stay the "
                 "same.")
 

@@ -1,12 +1,14 @@
 # Investment property
 
-Decision record: [ADR 0054](../decisions/0054-investment-property-in-the-ledger.md). Code: `InvestmentProperty`,
+Decision records: [ADR 0054](../decisions/0054-investment-property-in-the-ledger.md) and
+[ADR 0076](../decisions/0076-offset-account-on-an-investment-loan.md) (its loan's offset account). Code: `InvestmentProperty`,
 `Mortgage` and `run_ledger` in `retirement/ledger.py`; the `[investment_property]` plan section in
 `retirement/plan.py`.
 
 ## Purpose and scope
 
-This models one residential property let to tenants and held for the whole run, with an optional loan. It covers:
+This models one residential property let to tenants and held for the whole run, with an optional loan, which can have an offset
+account. It covers:
 
 - monthly cash flow: rent less running costs and loan repayments, paid before spending;
 - income tax on net rent, with losses carried forward or offset against salary;
@@ -29,6 +31,9 @@ the ledger.
 | `interest_only_years` | Interest-only years left | 0 | User input with a default |
 | `running_costs` | Repairs, council rates, insurance, strata and land tax, as a share of value a year | 1.5% | Assumption (engineering judgement: about 1% repairs and 0.5% for the rest) |
 | `losses_offset_salary` | A net rental loss reduces tax on other income | false | User input; see Tax |
+| `offset_balance` | Already in an offset account linked to the loan on the start date | 0 | User input |
+| `offset_share` | Share of money that would be invested outside super that goes into the offset account instead, 0 to 1; with the home loan's `offset_share` and `extra_share` no more than 1 | 0 | User input |
+| `offset_in_retirement` | From retirement, the first of a couple's: `spend` goes on paying bills from the account before investments are sold; `keep` leaves it against the loan, to pay only when nothing else can | `spend` | User input |
 
 Fixed in the model, not inputs:
 
@@ -57,9 +62,10 @@ value = value × (1 + growth)^(1/12)
 
 The loan follows the home loan's conventions ([home-loan.md](home-loan.md)):
 
-- interest accrues daily at `rate / 365` and is charged at month end;
+- interest accrues daily at `rate / 365` on the loan less what its offset account holds, and is charged at month end;
 - repayments are due every 14 days from the first payday on or after the start;
-- during an interest-only period each repayment is `loan × rate / 26`;
+- during an interest-only period each repayment is `loan × rate / 26`, or with an offset account the interest charged and not
+  yet paid, when that is less;
 - after it, the annuity `P = B r / (1 − (1 + r)^−n)`, with `r = rate / 26` and `n = round(years × 26) −
   interest-only fortnights`, clears the balance.
 
@@ -68,7 +74,7 @@ There is no redraw and no extra-repayment setting on this loan.
 Wealth (daily columns):
 
 ```
-spendable = cash + outside investments + accumulation + pension − home loan
+spendable = cash + offset accounts + outside investments + accumulation + pension − home loan
 total     = spendable + property_value − property_loan
 ```
 
@@ -76,10 +82,10 @@ total     = spendable + property_value − property_loan
 
 Each day, in the ledger's event order ([retirement-ledger.md](retirement-ledger.md)):
 
-1. **Interest** accrues on both loans.
+1. **Interest** accrues on both loans, on what their offset accounts did not cover at the previous close.
 2. **First of the month:** rent is received; the month's running costs fall due.
 3. **Repayments.** On an observation day, the home loan's required repayment, then this loan's, are paid through the
-   needs waterfall (cash, outside sales, accessible super). Unpaid amounts are a `shortfall` (event purpose
+   needs waterfall (cash, offset accounts, outside sales, accessible super). Unpaid amounts are a `shortfall` (event purpose
    `property_loan`) and stay on the loan.
 4. **Running costs** are paid the same way (purpose `property_costs`). An unpaid amount is a shortfall and is dropped,
    like unpaid spending.
@@ -92,6 +98,26 @@ Each day, in the ledger's event order ([retirement-ledger.md](retirement-ledger.
    - each loan reconciles (`owed = opening owed + interest − repaid`);
    - the value reconciles with its growth.
 
+### The loan's offset account
+
+ADR 0076. The account works as the home loan's does ([home-loan.md](home-loan.md#the-offset-account)): it takes `offset_share`
+of what would be invested until it holds as much as is owed, pays any bill once cash runs out, and frees what a smaller loan no
+longer needs. Two things are particular to this loan:
+
+- the interest it saves would have been deducted, so the rental result is higher by the same amount (see Tax);
+- in interest-only years the repayment falls with the interest. After them the repayment is the same as without an account, so
+  more of it is principal.
+
+With an account on the home loan too:
+
+- each account takes its own share of savings. What bills took is put back first, into the home loan's account and then this one;
+- with a fixed yearly contribution, all cash left above the buffer fills the home loan's account and then this one;
+- bills are paid from this account first and then from the home loan's, because less interest here saves less after tax. ADR 0076
+  gives the difference in rates at which the opposite would be better.
+
+The daily `offset_account` and `interest_saved` columns are both accounts together; `property_offset` and
+`property_interest_saved` are this loan's part. For a couple the account is the household's, whoever owns the property.
+
 ## Tax
 
 Each 30 June the year's rental result is:
@@ -99,6 +125,9 @@ Each 30 June the year's rental result is:
 ```
 net = rent received − interest incurred − running costs paid − loss carried forward
 ```
+
+The interest incurred is the interest charged, on the part of the loan that an offset account does not cover. The interest an
+account saves is not income (ATO ruling TR 93/6), and it is not a deduction either.
 
 - **A profit** (`net ≥ 0`) is assessable income.
 - **A loss, when `losses_offset_salary` is false (the default)**, is carried forward to the next year's calculation and
@@ -135,11 +164,12 @@ Two kinds of dwelling are exempt:
 On each Age Pension payday, using the previous close:
 
 - **Assets test:** the value less the loan secured on it, not below nil, is added to assessable assets. The property is
-  not the principal home. A charge on an asset reduces that asset's value (Social Security Act 1991 s 1121).
+  not the principal home. A charge on an asset reduces that asset's value (Social Security Act 1991 s 1121). An offset account
+  is a financial asset, as cash is, and does not change the loan that is deducted here.
 - **Income test:** net rent is income, on top of deemed income:
 
 ```
-other income = max(0, 12 × this month's rent − running_costs × value − owed × rate) / 26
+other income = max(0, 12 × this month's rent − running_costs × value − max(0, owed − offset account) × rate) / 26
 ```
 
 The Social Security Guide (4.3.8.30, "Real estate income") says rental income is generally assessed as it is for tax.
@@ -154,7 +184,8 @@ ADR 0055. With `move_in_date`, for a person who does not own the home they live 
 property becomes their home on that date:
 
 - the tenants' rent and the person's own rent stop;
-- the loan becomes the home loan, with the same repayment schedule and interest that is no longer deductible;
+- the loan becomes the home loan, with the same repayment schedule and interest that is no longer deductible, and its offset
+  account goes with it;
 - running costs become `home.running_costs` of the value (1% by default);
 - the value continues as `home_value`, growing at the property's rate, and stays in total wealth as *Home you moved
   into* (the move is a transfer, not a flow; later growth is *Property value growth*);
@@ -191,10 +222,18 @@ value less the loan on the first shortfall day, in today's dollars: what a sale 
 - **Outcomes bands:** *Spendable wealth*, *Investment property* and *Investment loan owed*, only when a path has a
   property.
 - **Path outcomes:**
-  - property value and loan owed at the end, and the date the loan is paid off;
+  - property value and loan owed at the end, and the date the loan is paid off (or becomes the home loan);
   - rent, costs and interest;
   - the rental loss carried forward at the end;
   - property equity when money ran out.
+- **With an offset account:**
+  - a loan card on the Outcomes page (Wealth tab), like the home loan's: what is owed in two parts, covered and charged
+    interest, with the median dates the loan is first covered and repaid, interest charged and saved, and the figures by year;
+  - in the path outcomes, `Property loan fully offset`, `Property loan repaid`, `Property loan interest` and `Interest saved by
+    property offset`, the last two in the yearly rows as well. Without a home loan of the household's own on the first day, all of
+    these and the card follow the loan through a move, when it becomes the home loan;
+  - a *Property loan's offset account* among the transfers between accounts. Wealth charts and `Added to offset account` show
+    both loans' accounts together.
 - **Withdrawal rate:** includes the property's interest and costs less rent, over spendable wealth.
 - **You tab:** an *Investment property* card with three main inputs and the rest under *More*. It shows the first year's
   net cash and taxable rental result. *Where your pay goes* includes the net cash.
@@ -225,6 +264,23 @@ Tax:
 - **With `losses_offset_salary`:** taxable income is $148,295, and the year's tax is $4,174.95 lower ($38,905.05 against
   $43,080.00).
 
+**With an offset account** (26 December 2026; the same year and person, who saves the rest of the pay):
+
+| `offset_share` | Owed at 30 June | In the account | Invested | Interest | Rental loss | Tax with `losses_offset_salary` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | $491,034.21 | – | $42,249.51 | $29,669.92 | $10,704.71 | $38,905.05 |
+| 0.5 | $490,154.19 | $21,124.75 | $21,124.75 | $28,789.89 | $9,824.68 | $39,248.25 |
+| 1 | $489,170.86 | $42,249.51 | $0 | $27,806.56 | $8,841.35 | $39,631.62 |
+
+- At 1 the account saves $1,863.36 of interest. Net wealth at 30 June is higher by exactly that, and the rental loss smaller by
+  exactly that.
+- With `losses_offset_salary` the year's tax is $726.57 higher, 39% of the interest saved (the 37% bracket and the Medicare
+  levy). It falls due after 30 June and leaves $1,136.79 of the saving.
+- By default the smaller loss is carried forward, so the extra tax comes only when later rent would have used the loss.
+
+An interest-only loan of $500,000 at 6% has fortnightly repayments of $1,153.85. With $100,000 in its account they are $920.55:
+14 days' interest on $400,000.
+
 ## Validation
 
 `tests/test_investment_property.py`:
@@ -239,6 +295,8 @@ Tax:
 - Age Pension assets and income;
 - plan validation, the TOML round trip and the inputs the plan builds.
 
+`tests/test_offset_account.py` covers the loan's offset account; ADR 0076 lists what it checks.
+
 ## Limitations
 
 - **Value:** a fixed growth rate on every path. It is not linked to markets, has no volatility and never falls, so wealth
@@ -248,7 +306,10 @@ Tax:
 - **Costs:** one share of value, smooth from month to month. No lumpy repairs, capital works, depreciation, borrowing
   costs or land tax rules by state.
 - **Rent:** a fixed 10% vacancy and management allowance; rent indexed to CPI.
-- **Loan:** a fixed rate, no offset or redraw, no fees, no refinancing.
+- **Loan:** a fixed rate, no fees, no refinancing, and no extra repayments or redraw. Money redrawn for private spending would no
+  longer be for the property, and interest on it could not be deducted (ADR 0076).
+- **Offset account:** it offsets this loan in full, has no fees, and never holds more than is owed. One account cannot serve two
+  loans.
 - **Tax:** quarantining by default in 2026-27 is a cautious choice, not the law (which starts in 2027-28). Both loss
   settings apply to the whole run. Rebate income and Division 293 income do not add back a rental loss.
 - **Age Pension:** current net rent is used, not the Services Australia annual estimate. A rental loss does not offset
@@ -264,5 +325,11 @@ Tax:
 - Social Security Act 1991 (Cth), s 1121.
 - Department of Social Services, *Social Security Guide*, 4.3.8.30 (real estate income), seen in a search excerpt on
   13 November 2026; the full page was not read.
+- Australian Taxation Office, Taxation Ruling [TR 93/6](https://ato.gov.au/law/view/pdf/pbr/tr1993-006.pdf), loan account offset
+  arrangements; and *Residential rental properties*,
+  [interest expenses](https://www.ato.gov.au/individuals-and-families/investments-and-assets/property-and-land/residential-rental-properties/rental-expenses/interest-expenses)
+  (money redrawn for private use). Read as search extracts on 26 December 2026.
+- Westpac, [What is an offset account?](https://www.westpac.com.au/personal-banking/home-loans/offset/what-is-offset-account/)
+  (interest is charged on the loan less the account). Read as a search extract on 26 December 2026.
 
-Revision history: 2026-11-13, first implementation; moving in (ADR 0055).
+Revision history: 2026-11-13, first implementation; moving in (ADR 0055). 2026-12-26, an offset account on the loan (ADR 0076).
