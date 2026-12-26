@@ -217,6 +217,11 @@ and is in none.)
 `outside_investments_joint` and so on), converted to today's dollars like the household's. The household's column is always
 the sum of its parts.
 
+**Wealth can be stacked three ways** ([ADR 0075](../decisions/0075-every-split-of-a-couples-wealth.md)): by account (cash, an
+offset account, outside investments, super, pension), by person (shared cash, everything of each person's, joint investments), or
+by both, with each person's investments, super and pension apart. On one path the three have the same total. Across paths each
+band is a median taken on its own, so the totals differ a little.
+
 **Withdrawal rates, spending and shortfalls** are the household's, over the household's spendable wealth and retired years.
 
 ## Assumptions and limitations
@@ -276,4 +281,4 @@ person's portfolio on it. Files name people by place, so results do not depend o
 ## Revision history
 
 - 2026-12-24: first version, with the implementation.
-- 2026-12-26: the home loan's offset account in the order of paying (ADR 0074).
+- 2026-12-26: the home loan's offset account in the order of paying (ADR 0074); wealth by person and account (ADR 0075).

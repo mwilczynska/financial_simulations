@@ -252,6 +252,33 @@ def test_a_couples_saved_run_opens_with_the_same_results(tmp_path, couple_run):
     assert stored.household_retired == date(2035, 4, 20)
 
 
+def test_every_way_of_stacking_a_couples_wealth_adds_up_to_the_same(couple_run):
+    """By account, by person and by both (ADR 0075), on one path and in the medians' columns."""
+    pytest.importorskip("streamlit")
+    from financial_simulations.ui import charts, people
+
+    charts.set_people(couple_run.plan)
+    daily = couple_run.result.daily
+    stacks = {view: charts.accounts(daily, view) for view in charts.WEALTH_VIEWS}
+    for frame, _ in stacks.values():
+        np.testing.assert_allclose(frame.sum(axis=1), daily["total"], rtol=1e-9)
+    frame, bands = stacks[charts.BY_BOTH]
+    names = [name for name, _ in bands.values()]
+    # Each person's super and pension lie side by side, so that one turns into the other; accounts never used are left out.
+    every = ["Shared cash", "Alex's investments", "Sam's investments", "Joint investments", "Alex's super", "Alex's pension",
+             "Sam's super", "Sam's pension"]
+    assert names == [name for name in every if name in names] and set(every[:7]) <= set(names)
+    assert len({colour for _, colour in bands.values()}) == len(bands)
+    np.testing.assert_allclose(frame["accumulation_partner"], daily["accumulation_partner"])
+    # A loan stays below zero once it is repaid: Vega stacks an exact zero on top of the accounts.
+    repaid = daily.assign(mortgage=np.r_[5e4, 2e4, np.zeros(len(daily) - 2)])
+    assert (charts.accounts(repaid, charts.BY_BOTH)[0]["mortgage"] < 0).all()
+    series = couple_run.path_series
+    for view in (charts.BY_PERSON, charts.BY_BOTH):
+        np.testing.assert_allclose(people.owner_columns(series, view).sum(axis=1),
+                                   series["Outside super"] + series["Super and pension"], rtol=1e-9)
+
+
 # ------------------------------------------------------------------ the app
 
 
@@ -323,6 +350,10 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     table = app.dataframe[0].value
     assert list(table.columns) == ["Measure", "Alex", "Sam", "Joint"]
     assert "Offset account" in app.get("vega_lite_chart")[-1].proto.spec  # who holds what
+    app.session_state["owner_view__0"] = "By person and account"
+    app.run()
+    assert not app.exception
+    assert "Sam's super" in app.get("vega_lite_chart")[-1].proto.spec
     assert table.set_index("Measure").loc["Retires at age", ["Alex", "Sam"]].tolist() == ["55", "60"]
     for tab in ("Risk over time", "Spending", "Age Pension", "Money in and out", "Tables"):
         app.session_state["outcome_tabs__0"] = tab
@@ -337,6 +368,10 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     shown = app.get("vega_lite_chart")[0].proto.spec
     assert not app.exception and "Shared cash" in shown and "Shared cash" not in first
     assert "Offset account" in shown and "Offset account" in first and "Added to offset account, net" in first
+    app.session_state["wealth_view__0"] = "By person and account"
+    app.run()
+    every = app.get("vega_lite_chart")[0].proto.spec
+    assert not app.exception and "Alex's super" in every and "Joint investments" in every and "Alex's super" not in shown
     picker = app.selectbox(key="ledger_path__0")
     picker.set_value(picker.options[1]).run()
     assert not app.exception

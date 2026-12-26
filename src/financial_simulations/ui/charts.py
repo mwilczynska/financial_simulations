@@ -16,9 +16,9 @@ import streamlit as st
 from financial_simulations.reporting.palette import (ACCOUNT_COLOURS, MORTGAGE_COLOUR, MOVED_HOME_COLOUR, OFFSET_COLOUR,
                                                      PROPERTY_COLOUR,
                                                      PROPERTY_LOAN_COLOUR, ADDED_COLOUR, AXIS, BLUE, FLOW_COLOURS, INK,
-                                                     INK_SECONDARY, MUTED, NET_COLOUR, OWNER_COLOURS, SURFACE,
+                                                     INK_SECONDARY, MUTED, NET_COLOUR, OWNER_COLOURS, SPLIT_COLOURS, SURFACE,
                                                      TICKER_COLOURS, TIER_COLOURS, portfolio_palette)
-from financial_simulations.retirement.couples import named, owner_names
+from financial_simulations.retirement.couples import named, own, owner_names
 from financial_simulations.retirement.outcomes import TIERS
 from financial_simulations.retirement.plan import holders, is_couple, people_names, whose
 from financial_simulations.rules.au.superannuation import age_on
@@ -27,6 +27,8 @@ from financial_simulations.ui.theme import MEDIUM, SHORT, TALL
 
 
 YEAR_TITLE = "Year ending 30 June"
+# The ways a couple's wealth can be stacked (ADRs 0072 and 0075). One person's is always by account.
+BY_ACCOUNT, BY_PERSON, BY_BOTH = WEALTH_VIEWS = ("By account", "By person", "By person and account")
 # The people of the plan on screen, set before results are drawn (``set_people``): each one's birth date and what their
 # age is called in a hover box. ``plan`` is a couple's, for the names in their charts; None for one person.
 PEOPLE = {"births": [], "plan": None}
@@ -213,17 +215,28 @@ def band_chart(frame, title, *, log=False, symlog=False, color=BLUE, percent=Fal
     return chart
 
 
-def accounts(daily, by_person=False):
+def own_accounts(plan) -> dict:
+    """Each of a couple's own accounts in stacking order: the ledger's column, then what it is called and its colour."""
+    kinds = {"outside_investments": "Investments", "accumulation": "Super", "pension": "Pension"}
+    split = {column: column.rpartition("_") for column in SPLIT_COLOURS}
+    return {column: (named(plan, own(kinds[kind], who)), SPLIT_COLOURS[column]) for column, (kind, _, who) in split.items()}
+
+
+def accounts(daily, view=BY_ACCOUNT):
     """Balances by account in a fixed order, with any loans as negative balances, and their labels and colours.
 
     The accounts are assets, then an investment property's value and the home you moved into (both in total
     wealth); each loan column appears only when something is
-    owed on the path, so the sum of a row is total wealth net of the loans. ``by_person`` groups a couple's accounts by
-    whose they are instead: shared cash, each person's investments and super together, and joint investments. An offset
-    account comes after cash, when it holds something.
+    owed on the path, so the sum of a row is total wealth net of the loans. A couple's accounts can be grouped by whose they
+    are instead (``BY_PERSON``): shared cash, each person's investments and super together, and joint investments; or shown
+    one by one (``BY_BOTH``), leaving out those that stay empty. An offset account comes after cash, when it holds something.
     """
     offset = {"offset_account": OFFSET_COLOUR} if "offset_account" in daily and (daily["offset_account"] > 0.005).any() else {}
-    if by_person:
+    if view == BY_BOTH:
+        held = {column: band for column, band in own_accounts(PEOPLE["plan"]).items() if (daily[column] > 0.005).any()}
+        colours = {"cash": ("Shared cash", OWNER_COLOURS["cash"]), **offset, **held}
+        frame = daily[list(colours)].copy()
+    elif view == BY_PERSON:
         names = {"cash": "Shared cash", **{column: name for column, (name, _) in offset.items()}, **owner_names(PEOPLE["plan"])}
         frame = pd.DataFrame({"cash": daily["cash"], **{column: daily[column] for column in offset},
                               **{who: daily[[f"{name}_{who}" for name in (
@@ -241,16 +254,23 @@ def accounts(daily, by_person=False):
     for column, colour in (("mortgage", MORTGAGE_COLOUR), ("property_loan", PROPERTY_LOAN_COLOUR)):
         if column in daily and (daily[column] > 0.005).any():
             colours[column] = colour
-            frame[column] = -daily[column]
+            # Always a trace below zero: an exact zero is stacked on top of the accounts, so the month a loan is repaid drew
+            # a line from the axis to the top of the stack.
+            frame[column] = -daily[column].clip(lower=1e-6)
     return frame, colours
 
 
-def balances_chart(daily, height=MEDIUM, x=None, zoom=True, by_person=False, **axis):
+def wrapped_legend(names) -> dict:
+    """The ``legend`` of a colour with more names than fit on one line across the page: two lines."""
+    return {"legend": alt.Legend(columns=(len(names) + 1) // 2)} if len(names) > 8 else {}
+
+
+def balances_chart(daily, height=MEDIUM, x=None, zoom=True, view=BY_ACCOUNT, **axis):
     """Stacked month-end balances by account, in a fixed account order and colour; a mortgage stacks below zero.
 
     ``x`` replaces the date encoding and ``zoom=False`` leaves zooming to the caller, for a panel of a stacked chart.
     """
-    frame, colours = accounts(daily, by_person)
+    frame, colours = accounts(daily, view)
     labels = [v[0] for v in colours.values()]
     monthly = frame.resample("ME").last().reset_index()
     long = monthly.melt("Date", var_name="account", value_name="balance")
@@ -262,7 +282,8 @@ def balances_chart(daily, height=MEDIUM, x=None, zoom=True, by_person=False, **a
     chart, _ = toggle(alt.Chart(long).mark_area(stroke=SURFACE, strokeWidth=1).encode(
         x=x if x is not None else alt.X("Date:T", title=None, axis=year_axis(long)),
         y=alt.Y("balance:Q", stack="zero", title="Today's dollars", axis=money_axis(**axis)),
-        color=alt.Color("Account:N", sort=labels, scale=alt.Scale(domain=labels, range=[v[1] for v in colours.values()])),
+        color=alt.Color("Account:N", sort=labels, scale=alt.Scale(domain=labels, range=[v[1] for v in colours.values()]),
+                        **wrapped_legend(labels)),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *age_tooltip(long), "Account:N",
                  alt.Tooltip("balance:Q", title="Balance", format="$,.0f"),
@@ -667,7 +688,7 @@ def fy_span(end_year, first, last, inset=0.16):
 
 
 def path_story(growth, kinds, colours, daily, household, additions, marks, states, heights=(300, 250, 330), group=False,
-               by_person=False):
+               view=BY_ACCOUNT):
     """One path in three panels on one date axis: markets, balances by account, and money in and out.
 
     ``growth`` is the path's growth of $1 in today's dollars by series (``kinds`` names each a portfolio or a
@@ -675,8 +696,8 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
     ``additions`` the yearly transfers from cash (``additions_frame``). ``states`` holds the legend state of the markets
     and flows panels. The panels share the x scale, so a drag or Shift+scroll moves all three, and one hairline
     follows the pointer through all three. With ``group`` the frames summarise a group of paths (median growth
-    and balances at month ends, average flows) and the axis titles say so. ``by_person`` stacks a couple's wealth by whose
-    it is (``accounts``).
+    and balances at month ends, average flows) and the axis titles say so. ``view`` is how a couple's wealth is stacked
+    (``accounts``).
 
     Speed (ADR 0056): the canvas renderer, a hover strip per month instead of a nearest-point search, and the
     weekly lines sent one row per week.
@@ -737,12 +758,12 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
         first, last)).properties(height=heights[0])
 
     # Wealth: the stacked balances.
-    balances, colours = accounts(daily, by_person)
+    balances, colours = accounts(daily, view)
     balances = balances.reindex(months, method="ffill")
     wealth_months = add_age(stamp.assign(Total=balances.sum(axis=1).to_numpy(),
                                          **{f"a{i}": balances[a].to_numpy() for i, a in enumerate(colours)}))
     rules = milestone_layers(marks)[:1]
-    areas = balances_chart(daily, x=x(), zoom=False, by_person=by_person, minExtent=wide).add_params(zoom).properties(
+    areas = balances_chart(daily, x=x(), zoom=False, view=view, minExtent=wide).add_params(zoom).properties(
         name="story_wealth_0")
     wealth = alt.layer(areas, *rules, *cursor_layers(
         wealth_months, x, cursor, [*when, *age_tooltip(wealth_months),

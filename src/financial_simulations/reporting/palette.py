@@ -42,9 +42,15 @@ PROPERTY_COLOUR, PROPERTY_LOAN_COLOUR = ("Investment property", B_CYAN), ("Inves
 # A former investment property you moved into stays in total wealth as your home: the property's brown flow hue.
 MOVED_HOME_COLOUR = ("Home you moved into", B_BROWN)
 
-# A couple's wealth by whose it is (ADR 0072). Four bands, as by account: eight owner-and-account bands cannot be told
-# apart, so the two views are switched instead.
+# A couple's wealth by whose it is (ADR 0072): four bands, as by account.
 OWNER_COLOURS = {"cash": B_AMBER, "you": "#0891b2", "partner": "#c2410c", "joint": B_LIME}
+# Every account of a couple in one stack, in stacking order (ADR 0075): investments blue, super purple and the pension green
+# as elsewhere, darker for the first person and lighter for the second, and the joint portfolio in the second outside shade.
+# In this order a person's super turns into their pension in place. Every two bands that touch in an ordinary plan pass the
+# palette check, whichever of the others are empty.
+SPLIT_COLOURS = {"outside_investments_you": "#2563eb", "outside_investments_partner": "#60a5fa",
+                 "outside_investments_joint": "#0d9f8a", "accumulation_you": "#5b21b6", "pension_you": "#166534",
+                 "accumulation_partner": "#d946ef", "pension_partner": "#4ecb3c"}
 # One person's life on a timeline, in ``couples.PHASES`` order: pay is blue, living on outside money amber, super purple
 # and the Age Pension pink, as in the charts of money.
 PHASE_COLOURS = (B_BLUE, B_AMBER, B_PURPLE, B_PINK)

@@ -159,15 +159,14 @@ def add_ages(table, d, years, position=1):
     return names
 
 
-def wealth_view(run, d):
-    """For a couple, whether the wealth panel stacks accounts or people; always accounts for one person."""
+def wealth_view(d):
+    """How the wealth panel is stacked: a couple's by account, by person or both (``charts.WEALTH_VIEWS``)."""
     if not d.couple:
-        return False
-    views = ("By account", "By person")
+        return charts.BY_ACCOUNT
     with st.container(horizontal=True, vertical_alignment="center"):
         st.markdown("**Wealth**", width="content")
-        return st.segmented_control("Wealth", views, required=True, label_visibility="collapsed",
-                                    key=sticky_choice("wealth_view", views)) == views[1]
+        return st.segmented_control("Wealth", charts.WEALTH_VIEWS, required=True, label_visibility="collapsed",
+                                    key=sticky_choice("wealth_view", charts.WEALTH_VIEWS))
 
 
 def story_colours(run, stats):
@@ -221,6 +220,9 @@ def group_story(run, d, members, label):
                                    **{f"pension_{who}": parts[own("Pension account", who)] for who in PEOPLE},
                                    **{f"accumulation_{who}": parts[own("Super", who)] - parts[own("Pension account", who)]
                                       for who in PEOPLE})
+        # Those add up to each person's median super, for the view by person. Shown apart, super has its own median.
+        super_alone = {f"accumulation_{who}": (series[own("Super", who)] - series[own("Pension account", who)])
+                       .groupby(series["Date"]).median() for who in PEOPLE}
     balances["total"] = (balances[["cash", "offset_account", "outside_investments", "accumulation", "pension",
                                    "property_value", "home_in_wealth"]].sum(axis=1)
                          - balances["mortgage"] - balances["property_loan"])
@@ -238,12 +240,14 @@ def group_story(run, d, members, label):
                     "The same three views as a single path, summarised over the group's paths: median markets, median "
                     "balances and average flows.")
         market_table(stats, "Median across the group")
-        by_person = wealth_view(run, d)
+        view = wealth_view(d)
+        if view == charts.BY_BOTH:
+            balances = balances.assign(**super_alone)
         slot, states = story_controls(list(growth.columns), items)
         with slot:
-            story_chart((id(run), "group", label, by_person), states, lambda: charts.path_story(
+            story_chart((id(run), "group", label, view), states, lambda: charts.path_story(
                 real_growth(growth, cpi), kinds, colours, balances, household, additions, d.marks, states, group=True,
-                by_person=by_person))
+                view=view))
         explain(combined_note(run, stats) +
                 "**Markets (top).** For each portfolio and ticker, the median across the group's paths of what $1 "
                 "invested on the first day is worth at each month end, in today's dollars, on a log scale. The table "
@@ -408,12 +412,12 @@ def path_story(run, d, path, result, daily):
                     "Three views of the same years on one date axis: what markets did, what your accounts held, and "
                     "the money that came in and went out.")
         market_table(stats)
-        by_person = wealth_view(run, d)
+        view = wealth_view(d)
         slot, states = story_controls(list(growth.columns), items)
         with slot:
-            story_chart((id(run), path, by_person), states, lambda: charts.path_story(
+            story_chart((id(run), path, view), states, lambda: charts.path_story(
                 real_growth(growth, cpi), kinds, colours, daily, household, additions, path_marks(run, d, result),
-                states, by_person=by_person))
+                states, view=view))
         explain(combined_note(run, stats) +
                 "**Markets (top).** Each line is $1 invested on the first day, in today's dollars, on a log scale: a "
                 "steady slope is steady growth, and a crash is the same drop wherever it happens. The thick line is "
@@ -425,7 +429,9 @@ def path_story(run, d, path, result, daily):
                 "becomes accessible, then super moves into the pension. Wealth follows the market line above, less what "
                 "you spend and pay in tax."
                 + (" *By person* stacks the same money by whose it is: each of your investments and super together, joint "
-                   "investments and the shared cash." if d.couple else "") + "\n\n"
+                   "investments and the shared cash. *By person and account* shows every one of those apart: darker shades are "
+                   f"{called_whose(people_names(run.plan)[0])}, lighter ones {called_whose(people_names(run.plan)[1])}."
+                   if d.couple else "") + "\n\n"
                 "**Money in and out (bottom).** One bar per financial year (1 July to 30 June). Above zero: take-home "
                 "salary, super contributions, the Age Pension and investment returns in good years. Below zero: "
                 "spending, tax (income tax, the 15% contributions tax, super fund tax and Division 296 tax together), "

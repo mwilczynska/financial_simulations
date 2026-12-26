@@ -4,7 +4,8 @@ Date: 2026-12-24.
 
 Status: accepted; implemented and tested. The user chose the layout on 24 December 2026 (below). Results come from the
 ledger of [ADR 0070](0070-a-couple-in-one-ledger.md); the colours extend
-[ADR 0047](0047-app-layout-and-one-visual-system.md).
+[ADR 0047](0047-app-layout-and-one-visual-system.md). [ADR 0075](0075-every-split-of-a-couples-wealth.md) adds a view of every
+person's every account to the two below.
 
 ## Context
 

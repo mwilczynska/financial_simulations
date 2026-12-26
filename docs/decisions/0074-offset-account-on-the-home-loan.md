@@ -137,4 +137,6 @@ contributions, a wealth target and an investment property among them) give the s
 **In the browser** (26 December 2026): an invented person ($350,000 owed, 16 paths) and an invented couple ($600,000 owed,
 $40,000 in the account, 60% and 10% shares, 16 paths) from the inputs to every results page. For the first, the account
 covered the loan by June 2034 on the median path. Spending it first in retirement, interest charged was $102,859 and saved
-$75,883; keeping it against the loan, $87,321 and $88,387.
+$75,883; keeping it against the loan, $87,321 and $88,387. A second invented couple ($300,000 owed, one retiring in 2032 and
+the other in 2039) who keep it: after the first retirement the account stayed against the loan, covered all of it from June
+2033 on the median path, and went on covering it until it was repaid.
