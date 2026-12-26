@@ -56,6 +56,9 @@ WEALTH_MEASURES = ("total", "spendable")
 # How a wealth target and the planned retirement age combine (ADR 0066): retire at whichever comes first, or only
 # once both have been reached.
 RETIREMENT_RULES = ("either", "both")
+# What becomes of an offset account on the home loan in retirement, from a couple's first retirement (ADR 0074): bills are
+# paid from it first, or it is kept against the loan and pays only when nothing else can.
+OFFSET_USES = ("spend", "keep")
 # Portfolios compared on the same market paths (ADR 0064): the plan's own and up to five others, each drawn in its
 # own colour. The plan's own is called ``plan.portfolio_name``.
 MAX_PORTFOLIOS = 6
@@ -97,6 +100,12 @@ YEAR_TO_DATE = ("labour_income", "salary_sacrifice", "payg_withheld", "concessio
 
 def is_couple(plan: dict) -> bool:
     return bool(plan.get("partner", {}).get("included"))
+
+
+def has_offset(plan: dict) -> bool:
+    """Whether the home loan has an offset account in use (ADR 0074)."""
+    loan = plan.get("mortgage", {})
+    return loan.get("balance", 0) > 0 and (loan.get("offset_balance", 0) > 0 or loan.get("offset_share", 0) > 0)
 
 
 def holders(plan: dict) -> tuple:
@@ -282,7 +291,8 @@ def normalize_plan(raw: dict) -> dict:
                "assumptions": {"cpi_annual", "wage_growth_annual", "planning_age"},
                "market": {"paths", "retirement_paths", "seed", "block_length", "currency"},
                "year_to_date": OWN_FIELDS["year_to_date"],
-               "mortgage": {"balance", "interest_rate", "years", "extra_share"},
+               "mortgage": {"balance", "interest_rate", "years", "extra_share", "offset_balance", "offset_share",
+                            "offset_in_retirement"},
                "home": {"value", "running_costs", "growth"},
                "investment_property": {"value", "weekly_rent", "loan", "growth", "interest_rate", "years",
                                        "interest_only_years", "running_costs", "losses_offset_salary",
@@ -399,7 +409,17 @@ def normalize_plan(raw: dict) -> dict:
     plan["mortgage"] = {"balance": c.number(mortgage, "balance", "mortgage", 0.0, low=0, high=1e8),
                         "interest_rate": c.number(mortgage, "interest_rate", "mortgage", 0.06, low=0, high=0.3),
                         "years": c.number(mortgage, "years", "mortgage", 25.0, low=0.5, high=40),
-                        "extra_share": c.number(mortgage, "extra_share", "mortgage", 0.0, low=0, high=1)}
+                        "extra_share": c.number(mortgage, "extra_share", "mortgage", 0.0, low=0, high=1),
+                        # An offset account linked to the loan (ADR 0074): what is in it today, and the share of money
+                        # that would be invested outside super that goes into it instead.
+                        "offset_balance": c.number(mortgage, "offset_balance", "mortgage", 0.0, low=0, high=1e8),
+                        "offset_share": c.number(mortgage, "offset_share", "mortgage", 0.0, low=0, high=1),
+                        "offset_in_retirement": c.choice(mortgage, "offset_in_retirement", "mortgage", "spend", OFFSET_USES)}
+    if plan["mortgage"]["offset_share"] + plan["mortgage"]["extra_share"] > 1 + 1e-9:
+        c.problems.append("mortgage.offset_share: with mortgage.extra_share it cannot be more than 1 (all of what would "
+                          "be invested)")
+    if plan["mortgage"]["offset_balance"] > 0 and plan["mortgage"]["balance"] == 0:
+        c.problems.append("mortgage.offset_balance: an offset account needs a home loan (mortgage.balance)")
     if plan["mortgage"]["balance"] > 0 and not plan["person"]["homeowner"]:
         c.problems.append("mortgage.balance: a home loan needs person.homeowner = true (the loan is on your own home)")
     # The home's value, for its running costs (ADR 0055). A zero value leaves those costs inside spending.
@@ -849,7 +869,9 @@ def build_inputs(plan: dict, *, market=None, returns=None):
     mortgage = None
     if plan["mortgage"]["balance"] > 0:
         mortgage = Mortgage(plan["mortgage"]["balance"], plan["mortgage"]["interest_rate"], plan["mortgage"]["years"],
-                            first_repayment, plan["mortgage"]["extra_share"])
+                            first_repayment, plan["mortgage"]["extra_share"], offset_balance=plan["mortgage"]["offset_balance"],
+                            offset_share=plan["mortgage"]["offset_share"],
+                            keep_offset=plan["mortgage"]["offset_in_retirement"] == "keep")
     home = None
     if plan["home"]["value"] > 0:
         home = Home(plan["home"]["value"], plan["home"]["running_costs"], plan["home"]["growth"])

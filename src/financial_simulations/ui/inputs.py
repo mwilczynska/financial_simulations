@@ -15,8 +15,8 @@ from financial_simulations.data.plan_markets import CUSTOM_TICKERS, FUND_TICKERS
 from financial_simulations.data.ticker_store import download, market, stored_symbols
 from financial_simulations.retirement.paths import most_workers
 from financial_simulations.retirement.ledger import Mortgage
-from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, MAX_PORTFOLIOS, PERSON_NAME_LENGTH,
-                                                   PORTFOLIO_NAME, PORTFOLIO_NAME_LENGTH, RENT_KEPT, called, called_whose,
+from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, MAX_PORTFOLIOS, OFFSET_USES,
+                                                   PERSON_NAME_LENGTH, PORTFOLIO_NAME, PORTFOLIO_NAME_LENGTH, RENT_KEPT, called, called_whose,
                                                    holders, is_couple,
                                                    people_names, sacrifice_per_year, whose, with_partner)
 from financial_simulations.rules.au.parameters import load_ruleset
@@ -262,7 +262,8 @@ def home_inputs(plan):
             key=key("rent_paid"), format="%.0f",
             help="Paid monthly before spending and rising with CPI, so a spending rule never cuts it. Leave it out of "
                  "spending. It stops if you move into your investment property."))
-        plan["mortgage"]["balance"], house["value"] = 0.0, 0.0
+        plan["mortgage"].update(balance=0.0, offset_balance=0.0)
+        house["value"] = 0.0
         st.caption("Rent Assistance is not modelled.")
         return
     person["weekly_rent"] = 0.0
@@ -289,6 +290,7 @@ def home_inputs(plan):
                                  "loan on a property you rent out goes in the Investment property card instead. Leave "
                                  "your repayments out of spending: the planner pays them separately.")
     if loan["balance"] <= 0:
+        loan["offset_balance"] = 0.0
         st.caption("No home loan.")
         return
     a, b = st.columns(2)
@@ -300,21 +302,93 @@ def home_inputs(plan):
                                          key=key("mortgage_years"),
                                          help="Sets the required repayment: the fortnightly amount that clears the "
                                               "balance in this many years."))
-    share = st.slider("Of the money you would invest, % paid off the loan instead", 0, 100,
-                      int(round(loan["extra_share"] * 100)), 5, key=key("mortgage_extra"),
-                      help="0 pays only the required repayments and invests the rest. 100 puts every spare dollar into "
-                           "the loan until it is gone, then invests. In between splits each dollar.")
-    loan["extra_share"] = share / 100
+    spare_cash(plan, loan)
     rate, n = loan["interest_rate"] / 26, max(1, round(loan["years"] * 26))
     repayment = loan["balance"] / n if rate == 0 else loan["balance"] * rate / (1 - (1 + rate) ** -n)
     st.metric("Required repayment", f"${repayment:,.0f} a fortnight", help=f"${repayment * 26:,.0f} a year, fixed in "
               "dollars until the loan is repaid. It comes before spending and saving.")
     explain("Each fortnight on payday the required repayment is paid from cash (or, if cash runs short, from sales of "
             "outside investments and then accessible super; anything still unpaid is a shortfall and stays on the "
-            "loan). Then your chosen share of whatever would be invested goes off the loan instead. Extra repayments can "
-            "be redrawn: when cash runs short for spending or tax, they are drawn back before any investments are "
-            "sold. Total wealth is shown net of the loan. Interest is not tax deductible, and the loan does not reduce assets for the Age "
-            "Pension, because your home is not counted either.", "How the home loan is modelled")
+            "loan). Total wealth is shown net of the loan. Interest is not tax deductible, and the loan does not reduce assets "
+            "for the Age Pension, because your home is not counted either.\n\n"
+            "**Offset account.** A bank account linked to the loan: interest is charged each day only on what you owe less what "
+            "is in the account, and the interest saved is not taxed. The required repayment stays the same, so more of it comes "
+            "off the loan. The money stays yours. While you work it pays any bill once cash runs out, before investments are "
+            "sold, and your spare cash first puts back what bills took; you choose what happens in retirement. When the account "
+            "holds as much as you owe, everything else is invested, and as the loan shrinks what it no longer needs is invested "
+            "too. The account counts as your asset for the Age Pension.\n\n"
+            "**Extra repayments** come off the loan itself. They can be redrawn while the loan lasts: when cash runs short for "
+            "spending or tax, they are drawn back after the offset account and before investments are sold.\n\n"
+            "Both save interest at the loan's rate. The difference is that money in the account can pay any bill and stays "
+            "within reach after the whole loan is covered, while paying the loan off ends the repayments and the redraw.",
+            "How the home loan is modelled")
+
+
+def spare_cash(plan, loan):
+    """How much of the money that would be invested outside super goes to the home loan instead: into an offset account
+    (ADR 0074) or off the loan (ADR 0052)."""
+    fixed = plan["outside"]["saving"] == "fixed"
+    if st.checkbox("Use an offset account", loan["offset_share"] > 0 or loan["offset_balance"] > 0, key=key("offset_on"),
+                   help="Put spare cash in a bank account linked to this loan. You are charged interest only on what you owe less "
+                        "what is in the account, and the money stays yours to spend."):
+        new = not loan["offset_share"] and not loan["offset_balance"]  # just ticked: everything goes in until told otherwise
+        a, b = st.columns(2)
+        with a:
+            loan["offset_balance"] = money("In the offset account today", loan["offset_balance"], "offset_balance",
+                                           help="Leave it out of *Cash today* on the Investments tab.")
+        loan["offset_in_retirement"] = b.selectbox(
+            "Once one of you retires" if is_couple(plan) else "Once you retire", list(OFFSET_USES),
+            index=OFFSET_USES.index(loan["offset_in_retirement"]), key=key("offset_in_retirement"),
+            format_func={"spend": "Spend it first", "keep": "Keep it against the loan"}.get,
+            help="*Spend it first*: the account pays bills as soon as cash runs out, so investments are left alone for longer, and "
+                 "interest starts again on what it no longer covers. *Keep it against the loan*: bills are paid from investments, "
+                 "then super, and from the account only when nothing else is left. What the shrinking loan no longer needs is "
+                 f"still freed. While you {'both ' if is_couple(plan) else ''}work the account always pays first, and your pay "
+                 "then tops it up again.")
+        if fixed:
+            rest = st.checkbox("Put in what is left after your fixed amount", new or loan["offset_share"] > 0, key=key("offset_rest"),
+                               help="You invest a fixed amount each year (Investments tab). What is left of your pay goes into the "
+                                    "account instead of staying in cash, until the account holds as much as you owe.")
+            loan["offset_share"] = (loan["offset_share"] or 1.0) if rest else 0.0
+        else:
+            loan["offset_share"] = st.slider(
+                "Of the money you would invest, % put in the offset account", 0, 100,
+                100 if new else round(loan["offset_share"] * 100), 5, key=key("offset_share"),
+                help="100 puts every spare dollar in the account until it holds as much as you owe, then invests. 0 keeps what is "
+                     "in it today and adds nothing. To use the account instead of super as well, lower your salary sacrifice: the "
+                     "take-home pay it adds is shared out the same way.") / 100
+    else:
+        loan["offset_balance"] = loan["offset_share"] = 0.0
+    # The two shares split what would be invested. Beside a fixed amount the account takes what is left over, so they compete
+    # only after retirement, when any share kept for the account is enough to keep it in use.
+    most = 100 if not loan["offset_share"] else 95 if fixed else 100 - round(loan["offset_share"] * 100)
+    paid = st.slider("Of the money you would invest, % paid off the loan", 0, most or 100, min(round(loan["extra_share"] * 100), most),
+                     5, key=key("mortgage_extra"), disabled=most == 0,
+                     help="Extra repayments, on top of the required ones. 0 makes none. 100 puts every spare dollar into the loan "
+                          "until it is gone, then invests. They can be redrawn for spending and tax while the loan lasts.")
+    loan["extra_share"] = min(paid, most) / 100
+    if fixed:
+        loan["offset_share"] = min(loan["offset_share"], 1 - loan["extra_share"])
+    elif loan["offset_share"]:
+        put, paid = round(loan["offset_share"] * 100), round(loan["extra_share"] * 100)
+        parts = ((put, "into the offset account"), (paid, "off the loan"), (100 - put - paid, "invested"))
+        st.caption("Of each spare dollar: " + ", ".join(f"{cents} cents {where}" for cents, where in parts if cents)
+                   + ". Once the account holds as much as you owe, its part is invested too.")
+
+
+def to_the_loan(plan, surplus, invested):
+    """What goes into the offset account, and what comes off the home loan as extra repayments, in the first year:
+    ``surplus`` is what is left of the pay, of which ``invested`` would be invested outside super."""
+    loan = plan["mortgage"]
+    if loan["balance"] <= 0:
+        return 0.0, 0.0
+    uncovered = max(loan["balance"] - loan["offset_balance"], 0.0)
+    if plan["outside"]["saving"] == "fixed":
+        offset = max(surplus, 0.0) - invested if loan["offset_share"] > 0 else 0.0
+    else:
+        offset = invested * loan["offset_share"]
+    offset = min(offset, uncovered)
+    return offset, min(invested * loan["extra_share"], uncovered - offset)
 
 
 def dollars(amount, escape=False):
@@ -485,18 +559,20 @@ def couple_pay_summary(plan):
     else:
         invested, joint = max(surplus, 0.0), plan["joint"]["saving_share"]
         parts = [invested * pay / sum(home) * (1 - joint) if sum(home) else 0.0 for pay in home] + [invested * joint]
-    extra = invested * plan["mortgage"]["extra_share"] if repayments else 0.0
-    keep = 1 - extra / invested if invested else 1.0
+    offset, extra = to_the_loan(plan, surplus, invested)
+    keep = 1 - (extra + (0.0 if fixed else offset)) / invested if invested else 1.0
     with right:
         st.markdown("| Together, a year | |\n| --- | ---: |\n" + "\n".join(
             f"| {label} | {cell(value)} |" for label, value in out if value or label == "Take-home pay")
             + f"\n| **Left over** | **{cell(surplus)}** |")
         goes = [f"{called_whose(name)} portfolio {cell(part * keep)}" for name, part in zip(names, parts) if part * keep > 0.5]
         goes += [f"the joint portfolio {cell(parts[2] * keep)}"] if parts[2] * keep > 0.5 else []
-        goes += [f"the home loan {cell(extra)}"] if extra > 0.5 else []
-        st.caption(("Of it, invested in the first year: " + "; ".join(goes) + "." if goes else
+        goes += [f"the offset account on your home loan {cell(offset)}"] if offset > 0.5 else []
+        goes += [f"extra repayments on the home loan {cell(extra)}"] if extra > 0.5 else []
+        idle = surplus - invested - offset if fixed else 0.0
+        st.caption(("Of it, in the first year: " + "; ".join(goes) + "." if goes else
                     "Nothing is left to invest: the gap is paid from cash and then by selling investments.")
-                   + (f" The other {cell(surplus - invested)} stays in cash." if fixed and surplus > invested + 1 else ""))
+                   + (f" The other {cell(idle)} stays in cash." if idle > 1 else ""))
     for name, amount in zip(names, into_super):
         notice(f"{whose(name)} super guarantee plus salary sacrifice (${amount:,.0f}) is above the "
                f"${rules['concessional_cap']:,.0f} concessional cap. Unless there is carried-forward unused cap, the run will "
@@ -511,8 +587,8 @@ that person's portfolio. After one of you retires the other's pay goes to the ot
 do not spend go to the portfolio of the person they were paid to. On the Investments tab you can send a share of all
 savings to a joint portfolio, or invest fixed amounts instead.
 
-**When cash runs short** the money comes from extra home loan repayments you can redraw, then from selling every
-investment portfolio in proportion to its size, then from the super of whoever can reach theirs.
+**When cash runs short** the money comes from an offset account on your home loan and then extra repayments you can redraw,
+then from selling every investment portfolio in proportion to its size, then from the super of whoever can reach theirs.
 """, "How a couple's money is shared")
 
 
@@ -531,7 +607,6 @@ def work_summary(plan):
     tax = assess(IncomeYear(labour_income=salary - sacrifice, reportable_employer_super=sacrifice,
                             low_tax_contributions=concessional,
                             private_hospital_cover=plan["person"]["private_hospital_cover"]), rules)
-    loan = plan["mortgage"]
     repayments = yearly_repayments(plan)
     estate = plan["investment_property"]
     property_net = property_first_year(estate)["net"] if estate["value"] > 0 else 0.0
@@ -540,8 +615,9 @@ def work_summary(plan):
                + property_net - housing)
     fixed = plan["outside"]["saving"] == "fixed"
     invested = min(plan["outside"]["contribution_per_year"], max(surplus, 0)) if fixed else max(surplus, 0)
-    extra = invested * loan["extra_share"] if loan["balance"] > 0 else 0.0
-    invested -= extra
+    offset, extra = to_the_loan(plan, surplus, invested)
+    left_in_cash = max(surplus, 0) - invested - offset if fixed else 0.0
+    invested -= extra + (0.0 if fixed else offset)
     st.caption("First-year estimate under the 2026-27 rules, before investment income.")
     a, b = st.columns(2)
     a.metric("Into super per year", f"${concessional:,.0f}",
@@ -552,11 +628,13 @@ def work_summary(plan):
              help="Estimated on salary less sacrifice, before investment income and capital gains.")
     b.metric("Added to outside investments", f"${invested:,.0f}/yr",
              help=("Your fixed contribution, limited to what is left after tax and spending." if fixed else
-                   "Take-home pay less tax and spending, all invested.") + " Set this on the Investments tab; contributions "
+                   "Take-home pay less tax and spending, less what goes to your home loan.") + " Set this on the Investments tab; contributions "
                   "from pay stop at retirement, after which spare cash above the buffer is reinvested.")
     if repayments:
-        st.caption(f"Home loan: \\${repayments:,.0f} a year of required repayments"
-                   + (f" and about \\${extra:,.0f} of extra repayments" if extra > 1 else "") + " in the first year.")
+        more = [f"about \\${amount:,.0f} {where}" for amount, where in ((offset, "into its offset account"),
+                                                                       (extra, "of extra repayments")) if amount > 1]
+        st.caption(f"Home loan, in the first year: \\${repayments:,.0f} of required repayments"
+                   + (", " if len(more) > 1 else " and " if more else "") + " and ".join(more) + ".")
     if housing:
         st.caption(f"Your home: about \\${housing:,.0f} a year of "
                    + ("rent" if plan["person"]["weekly_rent"] else "running costs") + ", paid before spending.")
@@ -564,8 +642,8 @@ def work_summary(plan):
         st.caption(f"Investment property: about \\${abs(property_net):,.0f} a year "
                    + ("added from rent after its costs and repayments." if property_net > 0
                       else "of costs and repayments beyond its rent, paid from pay.") + " Tax on its rent is not included.")
-    if fixed and surplus > invested + extra + 1:
-        st.caption(f"About ${surplus - invested - extra:,.0f} a year of leftover pay stays in cash, earning the cash interest rate.")
+    if left_in_cash > 1:
+        st.caption(f"About ${left_in_cash:,.0f} a year of leftover pay stays in cash, earning the cash interest rate.")
     notice("The fixed outside contribution is more than is left after tax and spending; only what is available "
            "above the cash buffer is invested each payday."
            if fixed and plan["outside"]["contribution_per_year"] > max(surplus, 0) + 1 else None)
@@ -730,7 +808,8 @@ SAVING_LABELS = {"surplus": "Everything left after tax and spending", "fixed": "
 
 
 def cash_amount(plan):
-    plan["outside"]["cash"] = money("Cash today", plan["outside"]["cash"], "cash")
+    plan["outside"]["cash"] = money("Cash today", plan["outside"]["cash"], "cash",
+                                    help="Leave out money in an offset account on your home loan: enter that with the loan.")
 
 
 def cash_buffer(plan):
@@ -754,10 +833,20 @@ def saving_mode(plan):
               "Contributions come out of your pay each fortnight and stop at your retirement date. "
               "After retirement all cash above the buffer is reinvested in this portfolio, such as "
               "pension payments, distributions and interest you do not spend."))
-    return plan["outside"]["saving"] == "fixed"
+    fixed, loan = plan["outside"]["saving"] == "fixed", plan["mortgage"]
+    goes = []
+    if loan["offset_share"]:
+        goes.append("the rest of your pay goes into the offset account" if fixed else
+                    f"{loan['offset_share']:.0%} of this goes into the offset account")
+    if loan["extra_share"]:
+        goes.append(f"{loan['extra_share']:.0%} of this comes off the loan")
+    if loan["balance"] > 0 and goes:
+        st.caption(f"Because of your home loan ({'Home' if couple else 'You'} tab), " + " and ".join(goes) + ".")
+    return fixed
 
 
-def contribution(table, name, help="Invested in equal amounts each fortnightly payday. Leftover pay stays in cash."):
+def contribution(table, name, help="Invested in equal amounts each fortnightly payday. Leftover pay stays in cash, or goes into "
+                                   "an offset account on your home loan if you use one."):
     table["contribution_per_year"] = money("Yearly addition to outside investments", table["contribution_per_year"], name,
                                            help=help)
 

@@ -34,6 +34,9 @@ ACCOUNT_COLOURS = {"cash": ("Cash", B_AMBER), "outside_investments": ("Outside i
                    "accumulation": ("Super (accumulation)", B_PURPLE), "pension": ("Account-based pension", B_GREEN)}
 # A home loan is drawn below zero under the accounts, only on paths that have one.
 MORTGAGE_COLOUR = ("Mortgage owed", B_RED)
+# An offset account on the home loan (ADR 0074) is drawn next to cash, in a darker step of its amber. Where the part of the
+# loan it covers lies against the loan's red, a lighter step keeps the two apart for every kind of colour vision.
+OFFSET_COLOUR, OFFSET_COVERED = ("Offset account", "#a16207"), "#cfa94a"
 # An investment property's value is drawn above the accounts and its loan below zero, only on paths that have one.
 PROPERTY_COLOUR, PROPERTY_LOAN_COLOUR = ("Investment property", B_CYAN), ("Investment loan owed", B_ROSE)
 # A former investment property you moved into stays in total wealth as your home: the property's brown flow hue.

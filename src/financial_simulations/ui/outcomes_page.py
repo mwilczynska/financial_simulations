@@ -7,13 +7,13 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import (BLUE, INK, MAGENTA, RETIREMENT_COLOURS, SURFACE,
-                                                     TIER_COLOURS, YELLOW)
-from financial_simulations.retirement.paths import OPTIONAL_SERIES
+from financial_simulations.reporting.palette import (BLUE, INK, MAGENTA, MORTGAGE_COLOUR, OFFSET_COVERED,
+                                                     RETIREMENT_COLOURS, SURFACE, TIER_COLOURS, YELLOW)
+from financial_simulations.retirement.paths import OFFSET, OPTIONAL_SERIES
 from financial_simulations.retirement.outcomes import (BAND_NAMES, FULL_RATE_SHARE, TIERS, band_width,
                                                        ending_percentiles, group_spending, retired_by_age,
                                                        retirement_bands, retirement_kinds, tier_shares)
-from financial_simulations.retirement.plan import is_couple
+from financial_simulations.retirement.plan import has_offset, is_couple
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts, people
@@ -102,7 +102,7 @@ def headline(run, d):
     spendable = outcomes.get("Spendable wealth at retirement", outcomes["Wealth at retirement"])
     b.metric("Median spendable wealth at retirement", compact(spendable.median()),
              help=("On the day the second of you retires" if d.couple else "On your retirement date")
-                  + ": cash, outside investments and super, less any home loan. An investment "
+                  + ": cash and any offset account, outside investments and super, less any home loan. An investment "
                   "property's equity is left out, because it is never sold; median total wealth including it was "
                   f"{compact(outcomes['Wealth at retirement'].median())}.")
     c.metric("Median ending wealth", compact(outcomes["Ending wealth after tax owed"].median()),
@@ -281,6 +281,105 @@ def wealth_tab(run):
                 + ("The axis is logarithmic above \\$1,000 and linear below, so \\$0 can be shown and a very high upper "
                    "tail does not flatten the median. " if wide else "")
                 + "Total wealth includes super that may not yet be accessible.")
+    if has_offset(run.plan) and run.path_series is not None and OFFSET in run.path_series:
+        loan_card(run, d)
+
+
+# What is owed on the home loan, in the two parts an offset account splits it into, from the bottom of the chart.
+LOAN_PARTS = {"Covered by the offset account": OFFSET_COVERED, "Charged interest": MORTGAGE_COLOUR[1]}
+
+
+def loan_months(series):
+    """Medians at each month end of what is owed on the home loan, what its offset account holds and what interest is
+    charged on, up to half a year after the median path has repaid it."""
+    owed, held = series["Mortgage owed"], series[OFFSET]
+    middle = pd.DataFrame({"Date": series["Date"], "Owed": owed, "Held": held, "Charged": (owed - held).clip(lower=0.0)})
+    middle = middle.groupby("Date").median()
+    owing = middle.index[middle["Owed"] > 0.5]
+    if len(owing):
+        middle = middle.loc[middle.index <= owing[-1] + pd.DateOffset(months=6)]
+    return middle.assign(Covered=(middle["Owed"] - middle["Charged"]).clip(lower=0.0)).reset_index()
+
+
+def loan_chart(months):
+    """What is owed on the home loan, stacked by whether the offset account covers it."""
+    long = pd.concat([months.assign(Part=part, Amount=months[column], order=i)
+                      for i, (part, column) in enumerate(zip(LOAN_PARTS, ("Covered", "Charged")))], ignore_index=True)
+    long = charts.add_age(long)
+    money = lambda column, title: alt.Tooltip(f"{column}:Q", title=title, format="$,.0f")
+    return charts.zoomable(alt.Chart(long).mark_area(stroke=SURFACE, strokeWidth=1).encode(
+        x=alt.X("Date:T", title=None, axis=charts.year_axis(long)),
+        y=alt.Y("Amount:Q", stack="zero", title="Owed on the home loan, today's dollars", axis=charts.money_axis()),
+        color=alt.Color("Part:N", sort=list(LOAN_PARTS), legend=alt.Legend(title=None, orient="top", symbolType="square"),
+                        scale=alt.Scale(domain=list(LOAN_PARTS), range=list(LOAN_PARTS.values()))),
+        order=alt.Order("order:Q"),
+        tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *charts.age_tooltip(long), money("Owed", "Owed on the loan"),
+                 money("Held", "In the offset account"), money("Charged", "Charged interest on")]).properties(height=MEDIUM - 60))
+
+
+def loan_years(run, d):
+    """The loan and its offset account by financial year, medians across paths, while anything is owed."""
+    series = run.path_series.loc[run.path_series["Path"].isin(d.outcomes["Path"]), ["Date", "Mortgage owed", OFFSET]]
+    dates = pd.DatetimeIndex(series["Date"])
+    ends = series.assign(**{"FY ending": np.asarray(dates.year + (dates.month >= 7))})
+    ends = ends.loc[np.asarray((dates.month == 6) | (dates == dates.max()))]
+    table = ends.groupby("FY ending")[["Mortgage owed", OFFSET]].median().join(
+        d.annual.groupby("FY ending")[["Mortgage interest", "Interest saved by offset"]].median(), how="inner")
+    owing = table.index[(table > 0.5).any(axis=1)]
+    table = table.loc[table.index <= owing[-1]] if len(owing) else table.iloc[:1]
+    years = [charts.period(year) for year in table.index]
+    table = table.set_axis(["Owed at 30 June", "In the offset account at 30 June", "Interest charged", "Interest saved"], axis=1)
+    return table.reset_index(drop=True).assign(Year=years)[["Year", *table.columns]]
+
+
+def middle_date(days):
+    """The middle of some dates written as text, leaving out empty ones, and the share of them that are not empty."""
+    found = pd.to_datetime(days.replace("", None)).dropna().sort_values()
+    return (f"{found.iloc[(len(found) - 1) // 2]:%b %Y}" if len(found) else "–"), len(found) / max(len(days), 1)
+
+
+def loan_card(run, d):
+    """How far the offset account covers the home loan, and what that saves (ADR 0074)."""
+    outcomes, until = d.outcomes, f"{d.end:%B %Y}"
+    covered, reach = middle_date(outcomes["Mortgage fully offset"])
+    repaid, repay = middle_date(outcomes["Mortgage paid off"])
+    with card("loan"):
+        chart_title("Your home loan and its offset account",
+                    "Interest is charged only on what the account does not cover. Medians across paths, today's dollars.")
+        a, b, c, e = st.columns(4)
+        a.metric("First fully covered", covered,
+                 help=(f"The first day the account holds all that is owed, or the loan is repaid: the median among the "
+                       f"{share(reach, 0)} of paths where that happens before {until}. No interest is charged while the loan is "
+                       "covered.") if reach else f"On no path does the account cover the whole loan before {until}.")
+        b.metric("Loan repaid", repaid,
+                 help=(f"The first day nothing is owed: the median among the {share(repay, 0)} of paths where that happens "
+                       f"before {until}.") if repay else f"On no path is the loan repaid before {until}.")
+        c.metric("Interest charged", compact(float(outcomes["Mortgage interest"].median())),
+                 help="All the interest on the home loan over the plan; the median path.")
+        e.metric("Interest saved", compact(float(outcomes["Interest saved by offset"].median())),
+                 help="The interest that money in the account kept off the loan, added up day by day; the median path. It is "
+                      "not income, so there is no tax on it.")
+        draw_once(("loan", id(run)), lambda: loan_chart(loan_months(run.path_series)))
+        with st.expander("The same figures by year", icon=":material/table:"):
+            table = once(("loan_years", id(run)), lambda: loan_years(run, d))
+            st.dataframe(table, hide_index=True, width="stretch", height=fit(table, 12), column_config={
+                "Year": st.column_config.TextColumn("Year (1 July – 30 June)", pinned=True),
+                **{column: money_column(column) for column in table.columns if column != "Year"}})
+        explain("The full height is what you owe. Money in the offset account matches the gold part, so no interest is charged "
+                "on it; interest is charged on the red part. The required repayment stays the same, so the less interest there "
+                "is, the more of each repayment comes off the loan.\n\n"
+                "The money in the account stays yours and counts in your wealth. "
+                + (("From the day the first of you retires" if d.couple else "In retirement")
+                   + " it is kept against the loan: bills are paid from investments and then super, and from the account only "
+                   "when nothing else is left."
+                   if run.plan["mortgage"]["offset_in_retirement"] == "keep" else
+                   "It pays bills as soon as cash runs out, before any investment is sold. In retirement it is therefore spent "
+                   "first, and interest starts again on what it no longer covers. The Plan page can keep it against the loan "
+                   "instead.") + "\n\n"
+                "**Is it better than investing?** Money in the account earns the loan's rate, "
+                f"{run.plan['mortgage']['interest_rate']:.2%} a year, for certain and free of tax. Investments may earn more or "
+                "less. To compare them, set the account's share to 0% on the Plan page and run again: the market paths stay the "
+                "same.")
 
 
 def ruin_metrics(run, d):
@@ -318,8 +417,8 @@ def ruin_metrics(run, d):
                       "enough to bridge to the access date.")
     a, b, c, e = st.columns(4)
     a.metric("Outside money ever ran out", share(float((outcomes["Outside money runs out"] != "").mean())),
-             help="Share of paths where cash and outside investments reached zero at some point (super may still "
-                  "have been available).")
+             help="Share of paths where all money outside super, in cash, any offset account and investments, reached "
+                  "zero at some point (super may still have been available).")
     b.metric("Ended with less than you started", share(float((outcomes["Ending wealth"] < start).mean())),
              help=f"Share of paths whose ending wealth was below the starting {compact(start)}.")
     c.metric("Ended below half of the start", share(float((outcomes["Ending wealth"] < 0.5 * start).mean())))
@@ -587,9 +686,9 @@ def flows_tab(run):
             net = net.merge(annual.groupby("FY ending")[wealth].median().reset_index(), on="FY ending")
         order = [f for f in charts.flow_palette() if f in set(stats["Flow"])]
         x = alt.X("FY ending:Q", axis=charts.fy_axis(annual), scale=charts.fy_scale(annual))
-        additions = (annual.groupby("FY ending")["Added to outside investments"].median().reset_index(name="AUD")
-                     if "Added to outside investments" in annual else pd.DataFrame(columns=["FY ending", "AUD"]))
-        additions = charts.with_period(additions)
+        additions = charts.with_period(charts.additions_frame({
+            label: annual.groupby("FY ending")[column].median().reset_index(name="AUD")
+            for label, column in charts.ADDITION_COLUMNS.items() if column in annual}))
         # The net change's middle half is in its tooltip, not drawn: in late years it is several times the bars' height
         # and would flatten them.
         domain = charts.flow_domain(stats, "Median", (net["Median"], additions["AUD"] if len(additions) else [0.0]))
@@ -606,18 +705,17 @@ def flows_tab(run):
                                         alt.Tooltip("P75:Q", title="75th percentile", format="$,.0f"),
                                         *[alt.Tooltip(f"{c}:Q", title="Median wealth at end", format="$,.0f")
                                           for c in wealth if c.endswith("end of year")]])
-        added = charts.additions_layer(additions, x)
-        layers = [bars, charts.zero_rule(), line] + ([added] if added is not None else [])
+        layers = [bars, charts.zero_rule(), line, *charts.additions_layers(additions, x)]
         chart = charts.with_milestones(alt.layer(*layers).properties(height=MEDIUM + 60), d.marks, "Position:Q")
-        return drawable(chart), added is not None
+        return drawable(chart), charts.additions_drawn(additions)
 
-    spec, has_added = once(("typical_year", id(run)), typical)
+    spec, lines = once(("typical_year", id(run)), typical)
     with card("typical"):
         chart_title("Money in and out in a typical year",
                     f"The median across all {len(outcomes):,} paths of each flow in each year: money in above zero, money "
                     "out below.")
         legend([("Median net change in wealth", INK, "line"),
-                *([("Added to outside investments", charts.ADDED_COLOUR, "line")] if has_added else [])])
+                *[(*charts.ADDITIONS[label], "line") for label in lines]])
         draw_specification(spec)
         explain("Each bar is the median across paths of that flow in that year. **Tax** adds income tax, the 15% "
                 "contributions tax, super fund tax and Division 296 tax; the yearly tables on the Paths page keep each "
@@ -626,7 +724,10 @@ def flows_tab(run):
                 "wealth; hover it for its 25th and 75th percentiles and the median wealth at the start and end of each "
                 "year. The dashed line is the median amount added to outside investments from your pay "
                 "each year, and after retirement from unspent pension payments and other spare cash; it moves money "
-                "from cash into the portfolio, so it is not a bar. Medians do not add up, so the bars do not sum "
+                "from cash into the portfolio, so it is not a bar. "
+                + ("The gold dashed line is the median put into the offset account, less what bills took out of it, so it is "
+                   "below zero while the account is being spent. " if charts.OFFSET_LABEL in lines else "")
+                + "Medians do not add up, so the bars do not sum "
                 "exactly to the median net change; investment returns vary most between paths. A single path on the "
                 "Paths page has bars that add up exactly.")
 

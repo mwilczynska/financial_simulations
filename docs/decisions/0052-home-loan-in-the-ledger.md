@@ -2,7 +2,7 @@
 
 Date: 2026-11-13.
 
-Status: accepted; implemented and tested.
+Status: accepted; implemented and tested. [ADR 0074](0074-offset-account-on-the-home-loan.md) adds an offset account.
 
 ## Context
 

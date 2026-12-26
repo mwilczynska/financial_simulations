@@ -296,6 +296,8 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     app.session_state["one_retired__0"] = "amount"
     app.run()
     app.number_input(key="spend_between__0").set_value(90000.0)
+    app.number_input(key="mortgage_balance__0").set_value(60000.0).run()  # with an offset account (ADR 0074)
+    app.checkbox(key="offset_on__0").check()
     app.number_input(key="years__0").set_value(20)
     app.number_input(key="paths__0").set_value(16)
     app.number_input(key="retirement_paths__0").set_value(3).run()
@@ -304,18 +306,23 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     assert not app.exception and not app.error
     plan = app.session_state.result.plan
     assert plan["partner"]["super"]["weights"] == {"GLSTOCK": 0.6, "COMM": 0.4} and plan["joint"]["investment_balance"] == 50000
-    assert plan["spending"]["one_retired_annual"] == 90000
+    assert plan["spending"]["one_retired_annual"] == 90000 and plan["mortgage"]["offset_share"] == 1
     folder = tmp_path / "output" / "plans" / "example-early-retirement"
     assert (folder / "retirement_stages.png").exists() and (folder / "retirement_stages.csv").exists()
     # Outcomes: the household's stages under the headline, and each person's own tab.
     assert [tab.label for tab in app.tabs] == ["Wealth", "Risk over time", "Spending", "Age Pension", "Money in and out",
                                                "Each of you", "Tables"]
     assert any("Alex retired, Sam working" in html.value and "Both retired" in html.value for html in app.get("html"))
+    # The home loan and how much of it the offset account covers, with the figures by year.
+    tiles = {metric.label: metric.value for metric in app.metric}
+    assert tiles["First fully covered"][-4:].isdigit()  # a month and year
+    assert "Interest saved" in tiles and any("In the offset account at 30 June" in table.value for table in app.dataframe)
     app.session_state["outcome_tabs__0"] = "Each of you"
     app.run()
     assert not app.exception
     table = app.dataframe[0].value
     assert list(table.columns) == ["Measure", "Alex", "Sam", "Joint"]
+    assert "Offset account" in app.get("vega_lite_chart")[-1].proto.spec  # who holds what
     assert table.set_index("Measure").loc["Retires at age", ["Alex", "Sam"]].tolist() == ["55", "60"]
     for tab in ("Risk over time", "Spending", "Age Pension", "Money in and out", "Tables"):
         app.session_state["outcome_tabs__0"] = tab
@@ -329,6 +336,7 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     app.run()
     shown = app.get("vega_lite_chart")[0].proto.spec
     assert not app.exception and "Shared cash" in shown and "Shared cash" not in first
+    assert "Offset account" in shown and "Offset account" in first and "Added to offset account, net" in first
     picker = app.selectbox(key="ledger_path__0")
     picker.set_value(picker.options[1]).run()
     assert not app.exception
@@ -336,6 +344,8 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
         app.session_state["path_tabs__0"] = tab
         app.run()
         assert not app.exception, tab
+        if widget == "moves_owner__0":
+            assert any("Offset account" in text.value for text in app.markdown)
         if widget:
             app.session_state[widget] = "Sam"
             app.run()

@@ -10,11 +10,11 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import (INK, INK_SECONDARY, MUTED, OWNER_COLOURS, PHASE_COLOURS, STAGE_COLOURS,
-                                                     SURFACE)
+from financial_simulations.reporting.palette import (INK, INK_SECONDARY, MUTED, OFFSET_COLOUR, OWNER_COLOURS, PHASE_COLOURS,
+                                                     STAGE_COLOURS, SURFACE)
 from financial_simulations.retirement.couples import (JOINT, OPENING, PEOPLE, PHASES, STAGES, earner_count,
                                                       first_to_retire, life_events, own, owner_names, stage_summary)
-from financial_simulations.retirement.flows import median_retirement
+from financial_simulations.retirement.flows import OFFSET_ACCOUNT, median_retirement
 from financial_simulations.retirement.plan import (called, called_whose, has_target, holders, horizon, is_are, joint_used,
                                                    people_names, retirement_window, whose)
 from financial_simulations.rules.au.superannuation import age_on, birthday
@@ -198,15 +198,20 @@ def own_table(plan, outcomes) -> pd.DataFrame:
 
 
 def owner_columns(series: pd.DataFrame) -> pd.DataFrame:
-    """Month-end balances by whose they are, from a couple's per-owner series: cash, each person's and the joint ones."""
-    return pd.DataFrame({"cash": series["Cash"], **{who: series[own("Outside investments", who)] + series[own("Super", who)]
-                                                    for who in PEOPLE}, "joint": series[own("Outside investments", "joint")]})
+    """Month-end balances by whose they are, from a couple's per-owner series: cash, any offset account, each person's and
+    the joint ones."""
+    offset = {OFFSET_ACCOUNT: series[OFFSET_ACCOUNT]} if OFFSET_ACCOUNT in series else {}
+    return pd.DataFrame({"cash": series["Cash"], **offset,
+                         **{who: series[own("Outside investments", who)] + series[own("Super", who)] for who in PEOPLE},
+                         "joint": series[own("Outside investments", "joint")]})
 
 
 def owner_chart(series: pd.DataFrame, plan, height=MEDIUM):
     """Stacked median balances by owner at each month end."""
-    names = {"cash": "Shared cash", **owner_names(plan)}
     middle = owner_columns(series).assign(Date=series["Date"]).groupby("Date").median().reset_index()
+    names = {"cash": "Shared cash", **({OFFSET_ACCOUNT: OFFSET_COLOUR[0]} if OFFSET_ACCOUNT in middle else {}),
+             **owner_names(plan)}
+    colours = {**OWNER_COLOURS, OFFSET_ACCOUNT: OFFSET_COLOUR[1]}
     kept = [who for who in names if who == "cash" or who in PEOPLE or middle[who].max() > 0.5]
     long = middle.melt("Date", value_vars=kept, var_name="who", value_name="Balance")
     long["Owner"] = long["who"].map(names)
@@ -216,7 +221,7 @@ def owner_chart(series: pd.DataFrame, plan, height=MEDIUM):
         x=alt.X("Date:T", title=None, axis=charts.year_axis(long)),
         y=alt.Y("Balance:Q", stack="zero", title="Median balance, today's dollars", axis=charts.money_axis()),
         color=alt.Color("Owner:N", sort=[names[who] for who in kept],
-                        scale=alt.Scale(domain=[names[who] for who in kept], range=[OWNER_COLOURS[who] for who in kept])),
+                        scale=alt.Scale(domain=[names[who] for who in kept], range=[colours[who] for who in kept])),
         order=alt.Order("order:Q"),
         tooltip=[alt.Tooltip("Date:T", format="%b %Y"), *charts.age_tooltip(long), "Owner:N",
                  alt.Tooltip("Balance:Q", format="$,.0f")]).properties(height=height), "Owner", [names[who] for who in kept], "owners")
@@ -244,7 +249,8 @@ def each_of_you_tab(run, d):
     if run.path_series is not None and "Cash" in run.path_series:
         with card("owners"):
             chart_title("Who holds what", "Median month-end balances: each person's investments and super together, joint "
-                                          "investments and the household's cash.")
+                                          "investments and the household's cash"
+                                          + (" and offset account." if OFFSET_ACCOUNT in run.path_series else "."))
             draw_once(("owners", id(run)), lambda: owner_chart(run.path_series, plan))
             explain("Each median is taken on its own, so the stack need not equal the median of total wealth. It moves for three "
                     "reasons: what each of you saves goes to your own portfolio, money is drawn from the portfolios in "

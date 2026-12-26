@@ -38,6 +38,7 @@ def household_rows(daily: pd.DataFrame) -> tuple:
     return HOUSEHOLD if "salary_partner" not in daily else (*OWN_SALARIES, *HOUSEHOLD[1:])
 
 
+OFFSET_ACCOUNT = "Offset account"
 TAXES = ("Income tax", "Contributions tax", "Super fund tax", "Division 296 tax")
 TAX = "Tax"
 PROPERTY_FLOWS = ("Rent", "Property costs", "Investment loan interest", "Property value growth")
@@ -144,9 +145,11 @@ def household_flows(daily: pd.DataFrame, inflation: bool = False) -> pd.DataFram
 
 
 def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """Money into (+) and out of (−) outside investments, super accumulation and the pension, by financial year.
+    """Money into (+) and out of (−) outside investments, super accumulation and the pension, by financial year, and an
+    offset account on the home loan.
 
-    A couple's accounts are each person's own, named ``Super (accumulation): you``, and the joint portfolio.
+    A couple's accounts are each person's own, named ``Super (accumulation): you``, and the joint portfolio. Cash, the
+    loan and its offset account are the household's.
     """
     rows = []
     couple = "salary_partner" in daily
@@ -182,15 +185,23 @@ def account_flows(daily: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
         # Only these events are transfers; selecting them first avoids walking every event row by row.
         wanted = (((kind == "buy") & (events["account"] == "outside") & (purpose == "investment"))
                   | ((kind == "sale") & (purpose == "withdrawal"))
-                  | kind.isin(("pension_commencement", "non_concessional_contribution")))
+                  | kind.isin(("pension_commencement", "non_concessional_contribution", "offset_deposit",
+                               "offset_withdrawal")))
         chosen = events.loc[wanted]
         owners = [f": {owner}" for owner in chosen["owner"].tolist()] if couple else [""] * len(chosen)
-        for when, event, amount, whose in zip(chosen["date"].tolist(), chosen["event"].tolist(), chosen["amount"].tolist(), owners):
+        for when, event, amount, whose, why in zip(chosen["date"].tolist(), chosen["event"].tolist(), chosen["amount"].tolist(),
+                                                   owners, purpose.loc[wanted].tolist()):
             d = when if isinstance(when, date) else pd.Timestamp(when).date()
             if event == "buy":
                 add(d, f"Outside investments{whose}", "Savings invested", amount)
             elif event == "sale":
                 add(d, f"Outside investments{whose}", "Sold to pay spending or tax", -amount)
+            elif event == "offset_deposit":
+                add(d, OFFSET_ACCOUNT, "Spare cash put in", amount)
+            elif event == "offset_withdrawal":
+                # Money a smaller loan no longer needs, or a fixed contribution the account helped to pay, was invested.
+                add(d, OFFSET_ACCOUNT, "Taken out to invest" if why in ("above the loan", "investment") else "Used to pay bills",
+                    -amount)
             elif event == "pension_commencement":
                 add(d, f"Super (accumulation){whose}", "Moved to pension", -amount)
                 add(d, f"Account-based pension{whose}", "Moved from super", amount)

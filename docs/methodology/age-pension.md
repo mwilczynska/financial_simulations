@@ -64,7 +64,7 @@ birthday) the ledger computes:
 
 ```
 maximum          = basic rate + pension supplement + energy supplement
-financial assets = cash + outside investments + accumulation super + account-based pension   (previous close; a home
+financial assets = cash + home loan's offset account + outside investments + accumulation super + account-based pension   (previous close; a home
                    loan is not deducted, see home-loan.md)
 assessed assets  = financial assets + other assets + investment property equity             (home exempt; equity is
                    value less its loan, not below nil, see investment-property.md; after moving into

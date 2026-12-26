@@ -203,8 +203,13 @@ Asset unit prices start at 1. On each day:
 charged at month end. The required repayment is paid before spending (step 7)
 through the same waterfall. Spending and tax may redraw extra repayments after
 cash and before sales, and an extra repayment takes `extra_share` of the new
-investment in step 10. Details are in [home-loan.md](home-loan.md)
-([ADR 0052](../decisions/0052-home-loan-in-the-ledger.md)). The daily `total`
+investment in step 10. An offset account linked to the loan takes
+`offset_share` of it, pays bills straight after cash (or last from retirement,
+if the plan keeps it against the loan), is part of the assets in the identity below
+and reduces the balance that interest is charged on. Details are in
+[home-loan.md](home-loan.md)
+([ADR 0052](../decisions/0052-home-loan-in-the-ledger.md),
+[ADR 0074](../decisions/0074-offset-account-on-the-home-loan.md)). The daily `total`
 is then net of the amount owed (`mortgage` column), and the identity below is
 checked on assets, with principal repaid net of redraws as an outflow. A second
 identity checks the loan.
@@ -446,4 +451,5 @@ an unassessed final period (ADR 0035); opening year-to-date position required fo
 bring-forward counted once per dollar and the age-75 acceptance deadline (ADR 0037); gross wages and the Work Bonus
 starting credit, and order-independent distributions (ADR 0038). 2026-11-13, home loan, with total wealth net
 of it (ADR 0052); investment property, with spending rules on spendable wealth (ADR 0054); home value, rent paid and moving in (ADR 0055).
-2026-12-24, couples (ADR 0070), and sales with less overhead (ADR 0073).
+2026-12-24, couples (ADR 0070), and sales with less overhead (ADR 0073). 2026-12-26, an offset account on the home
+loan (ADR 0074).

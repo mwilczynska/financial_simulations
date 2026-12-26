@@ -55,6 +55,9 @@ Scope and conventions (see docs/methodology/retirement-ledger.md):
   a fixed fortnightly repayment before spending, and receives ``extra_share``
   of new investment as redrawable extra repayments. ``total`` is net of the
   amount owed; the Age Pension means test uses assets (docs/methodology/home-loan.md).
+  An offset account linked to it holds spare cash: interest is charged on the
+  loan less the account, which stays the household's own cash, in every wealth
+  total and in the means test (ADR 0074).
 * With ``home``, the home's running costs are paid monthly before spending and
   its value grows monthly; the home is in no wealth total (``home_value`` column).
 * With ``investment_property``, rent arrives monthly, running costs and a
@@ -259,6 +262,13 @@ class Mortgage:
     # Fortnights of interest-only repayments (``balance * annual_rate / 26``) before the annuity starts; the annuity then
     # clears the balance over the rest of ``years``.
     interest_only_years: float = 0.0
+    # An offset account linked to the loan (ADR 0074): what it holds on the opening date, and the share of what would be
+    # invested outside super that goes into it instead, until it holds as much as is owed. With neither there is none.
+    offset_balance: float = 0.0
+    offset_share: float = 0.0
+    # From retirement (the first of a couple's), leave the account against the loan: it then pays only what no other money
+    # can. Otherwise it goes on paying bills as soon as cash runs out, as it does until then.
+    keep_offset: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "first_repayment", as_date(self.first_repayment))
@@ -269,8 +279,16 @@ class Mortgage:
             raise ValueError("Mortgage term must be more than 0 and at most 50 years.")
         if not 0 <= self.extra_share <= 1:
             raise ValueError("The share of savings paid off the mortgage must be between 0 and 1.")
+        _money(self.offset_balance, "Offset account balance")
+        if not 0 <= self.offset_share <= 1 or self.offset_share + self.extra_share > 1 + 1e-9:
+            raise ValueError("The share of savings put in the offset account must be between 0 and 1, and with the share "
+                             "paid off the mortgage no more than 1.")
         if not 0 <= self.interest_only_years or round(self.interest_only_years * 26) >= round(self.years * 26):
             raise ValueError("Interest-only years must be nonnegative and shorter than the loan term.")
+
+    @property
+    def has_offset(self) -> bool:
+        return self.offset_balance > 0 or self.offset_share > 0
 
     @property
     def interest_only_fortnights(self) -> int:
@@ -350,8 +368,8 @@ class InvestmentProperty:
             raise ValueError("Property value and rent growth must be annual rates between -50% and 100%.")
         if not 0 <= self.running_costs < 1 or not 0 <= self.rent_kept <= 1:
             raise ValueError("Running costs must be a share of value below 1 and rent kept a share between 0 and 1.")
-        if self.loan is not None and self.loan.extra_share:
-            raise ValueError("Extra repayments are modelled on the home loan only.")
+        if self.loan is not None and (self.loan.extra_share or self.loan.has_offset):
+            raise ValueError("Extra repayments and an offset account are modelled on the home loan only.")
         if not 0 <= self.owned_share <= 1:
             raise ValueError("The share of the property owned must be between 0 and 1.")
 
@@ -504,12 +522,15 @@ class LedgerScenario:
 
 class _Loan:
     """Running state of a loan: interest accrues daily, is charged on each month's last day, and repayments clear
-    accrued interest first. ``redraw`` is extra repaid and not yet drawn back."""
+    accrued interest first. ``redraw`` is extra repaid and not yet drawn back. ``offset`` is what a linked offset
+    account holds, on which no interest is charged, and ``to_return`` what bills have taken from that account while
+    someone works and spare cash has not yet put back."""
 
     def __init__(self, terms: Mortgage | None, start: date, end: date):
         self.terms = terms
         self.balance = terms.balance if terms else 0.0
-        self.accrued = self.redraw = self.due = 0.0
+        self.offset = terms.offset_balance if terms else 0.0
+        self.accrued = self.redraw = self.due = self.to_return = 0.0
         self.daily_rate = terms.annual_rate / 365 if terms else 0.0
         self.days: dict = {}  # repayment day -> scheduled amount
         if terms and terms.balance > 0:
@@ -525,10 +546,15 @@ class _Loan:
         return self.balance + self.accrued
 
     def accrue(self) -> float:
-        """One calendar day's interest on the previous close's balance."""
-        charge = self.balance * self.daily_rate if self.balance > 0 else 0.0
+        """One calendar day's interest on the previous close's balance, less what the offset account then held."""
+        bearing = self.balance - self.offset
+        charge = bearing * self.daily_rate if bearing > 0 else 0.0
         self.accrued += charge
         return charge
+
+    def saved(self) -> float:
+        """The interest the offset account saves on one calendar day."""
+        return max(0.0, min(self.balance, self.offset)) * self.daily_rate
 
     def reduce(self, amount: float) -> None:
         against_interest = min(amount, self.accrued)
@@ -871,6 +897,8 @@ FLOWS = ("market_pnl", "salary", "employer_contributions", "contributions_tax", 
          "division_296", "mortgage_interest", "mortgage_repaid", "rent", "property_costs", "property_interest",
          "property_loan_repaid", "property_growth", "home_costs", "home_growth", "rent_paid")
 IN_TRANSIT = ("pending_contributions", "tax_liabilities")
+# With an offset account on the home loan, the frame ends with its balance and the interest it saved that day.
+OFFSET = ("offset_account", "interest_saved")
 # A couple's frame ends with each person's own part of these columns, as ``salary_you`` and ``salary_partner``. The
 # joint portfolio has a balance only. The household column is always the sum.
 OWN_BALANCES = ("outside_investments", "accumulation", "pension")
@@ -948,6 +976,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
     retired_from = _household_retired(scenario)
     leaving = [m.person.retirement_date for m in members if m.employment and m.employment.annual_salary > 0]
     one_retired_from = min((day for day in leaving if day is not None), default=None) if couple and len(leaving) == 2 else None
+    first_retired_from = retired_from if one_retired_from is None else one_retired_from
     joint_paydays = set()
     if joint is not None and joint.contribution_per_payday:
         last = max(members[0].paydays, default=start - timedelta(days=1))
@@ -967,6 +996,10 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
     # ``accrued`` is this month's interest not yet charged. Only the home loan has a redraw.
     mortgage = scenario.mortgage
     home = _Loan(mortgage, start, end)
+    offset_on = mortgage is not None and mortgage.balance > 0 and mortgage.has_offset
+    if mortgage is not None and mortgage.has_offset and not offset_on:
+        raise ValueError("An offset account needs a home loan to be linked to.")
+    offset_share = mortgage.offset_share if offset_on else 0.0
     prop = scenario.investment_property
     if prop and not couple and prop.owned_share != 1:
         raise ValueError("One person owns the whole investment property; a share needs a partner.")
@@ -992,6 +1025,14 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
 
     def owed():
         return home.owed()
+
+    def offset_room():
+        """What is owed on the home loan and not offset: all of it without an offset account."""
+        return home.owed() - home.offset
+
+    def offset_waits():
+        """Whether cash left over after fixed contributions would go into the offset account."""
+        return offset_on and (offset_share > 0 or home.to_return > TOLERANCE) and offset_room() > TOLERANCE
 
     def monthly_rent(day):
         """Rent received in the month, after vacancy and management, stepped up each 1 July."""
@@ -1378,11 +1419,35 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
         take = min(amount, whole)
         return [(m, take * value / whole) for m, value in zip(who, values) if value > 0]
 
+    def from_offset(amount, purpose):
+        home.offset -= amount
+        log("offset_withdrawal", amount, "offset", purpose=purpose, balance=home.offset)
+
+    def into_offset(amount):
+        if amount > TOLERANCE:
+            state.cash -= amount
+            home.offset += amount
+            log("offset_deposit", amount, "offset", balance=home.offset)
+
     def pay_need(need, kind):
-        """Waterfall: cash, mortgage redraw, outside sales, accessible accumulation, then extra pension payments."""
+        """Waterfall: cash, the offset account, mortgage redraw, outside sales, accessible accumulation, then extra
+        pension payments. An account kept against the loan from the first retirement comes last."""
         paid = min(state.cash, need)
         state.cash -= paid
         rules = members[0].fy["rules"]
+        if paid < need - TOLERANCE and home.offset > TOLERANCE:
+            # The household's own cash at call, so it can pay any bill, a loan repayment included.
+            within = home.offset
+            if mortgage.keep_offset and first_retired_from is not None and day >= first_retired_from:
+                # Kept back, except for the part of a repayment that the smaller loan would free anyway: selling
+                # investments for it, only to buy them again with what was freed, would realise gains for nothing.
+                within = min(within, max(0.0, need - offset_room())) if kind == "mortgage" else 0.0
+            drawn = min(need - paid, within)
+            if drawn > TOLERANCE:
+                from_offset(drawn, kind)
+                if retired_from is None or day < retired_from:
+                    home.to_return += drawn
+                paid += drawn
         if (paid < need - TOLERANCE and kind in ("spending", "tax", "home_costs", "rent_paid")
                 and home.redraw > TOLERANCE):
             # Extra repayments can be drawn back for spending, tax and the home's running costs, adding to the loan;
@@ -1414,6 +1479,10 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                     own(m, "pension_payments", extra)
                     log("pension_payment", extra, "pension", m.name, purpose=kind)
                 paid += extra
+        if paid < need - TOLERANCE and home.offset > TOLERANCE:
+            drawn = min(need - paid, home.offset)  # kept back until now, when nothing else is left
+            from_offset(drawn, kind)
+            paid += drawn
         shortfall = need - paid
         if shortfall <= TOLERANCE:  # rounding residue from proportional sales, not an unmet need
             return paid, 0.0
@@ -1680,7 +1749,8 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
     # (ADR 0073).
     growth = 1 + np.asarray(path.returns, dtype=float)
     factors = growth.tolist() if couple else [tuple(row) for row in growth]
-    columns = {name: [0.0] * count for name in (*BALANCES, *FLOWS, *IN_TRANSIT, *own_columns(couple))}
+    columns = {name: [0.0] * count for name in (*BALANCES, *FLOWS, *IN_TRANSIT, *own_columns(couple),
+                                                *(OFFSET if offset_on else ()))}
     columns["is_observation"] = [n is not None for n in observed]
 
     def note_access():
@@ -1770,6 +1840,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
         *((columns[f"outside_investments_{p.name}"], p, "value") for p in portfolios),
         *((columns[f"accumulation_{m.name}"], m, "acc_value") for m in members),
         *((columns[f"pension_{m.name}"], m, "pen_value") for m in members)]
+    offset_column, saved_column = [columns[name] for name in OFFSET] if offset_on else (None, None)
     while position < count:
         day = days[position]
         observation = observed[position]
@@ -1791,9 +1862,11 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                 credited = quiet_cash * daily_interest
                 quiet_cash = quiet_cash + credited
             if observation is None or not (waiting or position >= tax_from
-                                           or (position >= sweep_from and quiet_cash - cash_buffer > smallest)):
+                                           or (quiet_cash - cash_buffer > smallest
+                                               and (position >= sweep_from or offset_waits()))):
                 # A quiet day: the statements the full day below would run, in its order, and nothing else.
                 opening = closing_assets
+                saved = home.saved() if offset_on else 0.0
                 mortgage_interest = home.accrue() if home.balance > 0 else 0.0
                 property_interest = prop_loan.accrue() if prop_loan.balance > 0 else 0.0
                 if property_interest:
@@ -1817,11 +1890,11 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                         acc_value += value
                         m.pen_value = value = _value(m.pen, prices)
                         pen_value += value
-                    assets_total = state.cash + outside_value + acc_value + pen_value
+                    assets_total = state.cash + outside_value + acc_value + pen_value + home.offset
                     market_pnl = assets_total - opening - credited
                     rule_state["fy_pnl"] += market_pnl
                 else:
-                    assets_total = state.cash + outside_value + acc_value + pen_value
+                    assets_total = state.cash + outside_value + acc_value + pen_value + home.offset
                 mortgage_owed, property_owed = home.balance + home.accrued, prop_loan.balance + prop_loan.accrued
                 spendable = assets_total - mortgage_owed
                 home_in_wealth = house["value"] if tenure["moved"] else 0.0
@@ -1834,6 +1907,8 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                     column[position] = value
                 for column, item, name in own_values:
                     column[position] = getattr(item, name)
+                if offset_on:
+                    offset_column[position], saved_column[position] = home.offset, saved
                 if check_from <= position <= check_to:
                     retire_now = reached(position, total, spendable)
                 position += 1
@@ -1872,9 +1947,10 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
             for m in members:
                 m.acc_value, m.pen_value = _value(m.acc, state.prices), _value(m.pen, state.prices)
             opening = (state.cash + sum([_value(p.units, state.prices) for p in portfolios])
-                       + sum([m.acc_value for m in members]) + sum([m.pen_value for m in members]))
+                       + sum([m.acc_value for m in members]) + sum([m.pen_value for m in members]) + home.offset)
         opening_debt, opening_prop_debt, opening_value = owed(), prop_loan.owed(), estate["value"]
         # Interest on the previous close's balance accrues every calendar day and is charged at month end.
+        saved = home.saved() if offset_on else 0.0
         flows["mortgage_interest"] = home.accrue()
         flows["property_interest"] = prop_loan.accrue()
         for m, share in zip(members, prop_shares):
@@ -1897,7 +1973,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
             for m in members:
                 acc_now += _value(m.acc, state.prices)
                 pen_now += _value(m.pen, state.prices)
-            flows["market_pnl"] = state.cash + outside_now + acc_now + pen_now - opening - flows["interest"]
+            flows["market_pnl"] = state.cash + outside_now + acc_now + pen_now + home.offset - opening - flows["interest"]
             rule_state["fy_pnl"] += flows["market_pnl"]
         if day in quarter_ends:
             # Every entitlement comes from one holdings snapshot and every price falls before anything is reinvested,
@@ -2159,13 +2235,42 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
             # buffer, or the scheduled payday contributions as far as cash above the buffer allows (no catch-up).
             # From the retirement date all cash above the buffer is reinvested, such as unspent pension payments.
             retired = retired_from is not None and day >= retired_from
+            if offset_on:
+                if retired:
+                    home.to_return = 0.0  # from now on the account is there to be spent
+                above = home.offset - owed()
+                if above > TOLERANCE:
+                    # The loan has fallen below what the account holds; the rest saves no interest and is spare cash again.
+                    from_offset(above, "above the loan")
+                    state.cash += above
             available = state.cash - scenario.cash_buffer
             by_due = not retired and scenario.outside_contribution_per_payday is not None
             amount = min(sum([p.saving_due for p in portfolios]), available) if by_due else available
+            if by_due and offset_share > 0:
+                # Earlier leftovers are in the account, so it helps to pay a fixed contribution that cash above the
+                # buffer does not cover. It keeps what the buffer is short of.
+                due = sum([p.saving_due for p in portfolios])
+                moved = min(due - max(amount, 0.0), home.offset + min(available, 0.0))
+                if moved > TOLERANCE:
+                    from_offset(moved, "investment")
+                    state.cash += moved
+                    amount = max(amount, 0.0) + moved
             if amount > (TOLERANCE if by_due else smallest):
-                if mortgage and mortgage.extra_share > 0 and owed() > TOLERANCE:
-                    # The chosen share of what would be invested pays the loan down instead, while anything is owed.
-                    extra = min(amount * mortgage.extra_share, owed())
+                shared = amount  # what the loan's two shares are taken from
+                if offset_on and not by_due and offset_room() > TOLERANCE:
+                    # First what bills took from the account since spare cash last went in, so that the chosen share is of
+                    # what is really saved, however small the buffer; then that share, until all that is owed is offset.
+                    room = offset_room()
+                    back = min(amount, home.to_return, room)
+                    shared = amount - back
+                    deposit = back + min(shared * offset_share, room - back)
+                    home.to_return -= back
+                    into_offset(deposit)
+                    amount -= deposit
+                if mortgage and mortgage.extra_share > 0 and offset_room() > TOLERANCE:
+                    # The chosen share of what would be invested pays the loan down instead, while anything is owed that
+                    # no offset account covers.
+                    extra = min(shared * mortgage.extra_share, offset_room())
                     state.cash -= extra
                     home.reduce(extra)
                     if owed() > 0:
@@ -2176,6 +2281,14 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                 if amount > TOLERANCE:
                     state.cash -= amount
                     invest(amount, by_due)
+            if by_due and offset_waits():
+                # After a fixed contribution, the cash left above the buffer goes into the account; without a share of
+                # savings for it, only what bills took from it goes back.
+                spare = state.cash - scenario.cash_buffer
+                if spare > smallest:
+                    returned = min(spare if offset_share > 0 else home.to_return, spare, offset_room())
+                    into_offset(returned)
+                    home.to_return = max(0.0, home.to_return - returned)
             for p in portfolios:
                 p.saving_due = 0.0
         if day == rules.end:
@@ -2202,7 +2315,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
             m.acc_value, m.pen_value = _value(m.acc, state.prices), _value(m.pen, state.prices)
             acc_value += m.acc_value
             pen_value += m.pen_value
-        assets_total = state.cash + outside_value + acc_value + pen_value
+        assets_total = state.cash + outside_value + acc_value + pen_value + home.offset
         expected = (opening + flows["market_pnl"] + flows["salary"] + flows["employer_contributions"] + flows["interest"]
                     + flows["age_pension"] + flows["rent"]
                     - flows["contributions_tax"] - flows["spending_paid"] - flows["tax_paid"] - flows["fund_tax"]
@@ -2237,6 +2350,8 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
             columns[name][position] = value
         for name, value in flows.items():
             columns[name][position] = value
+        if offset_on:
+            offset_column[position], saved_column[position] = home.offset, saved
         if couple:
             for column, item, name in own_values:
                 column[position] = getattr(item, name)
@@ -2282,6 +2397,7 @@ def _run(path: MarketPath, scenario: LedgerScenario, rules_by_year: dict, *, eve
                    "pending_contributions": [{"due": str(p[0]), "amount": p[1]} for p in state.pending],
                    "unscheduled_spending": [{"scheduled": str(d), "amount": a} for d, a in spending_due if a > 0],
                    "mortgage": owed(), "property_loan": prop_loan.owed(), "property_value": estate["value"],
+                   **({"offset_account": home.offset} if offset_on else {}),
                    "rental_loss_carried_forward": everyone([m.carried for m in members]),
                    "capital_losses_carried_forward": everyone([m.losses_bf for m in members]),
                    "unused_concessional": members[0].unused,

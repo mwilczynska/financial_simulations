@@ -13,7 +13,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from financial_simulations.reporting.palette import (ACCOUNT_COLOURS, MORTGAGE_COLOUR, MOVED_HOME_COLOUR, PROPERTY_COLOUR,
+from financial_simulations.reporting.palette import (ACCOUNT_COLOURS, MORTGAGE_COLOUR, MOVED_HOME_COLOUR, OFFSET_COLOUR,
+                                                     PROPERTY_COLOUR,
                                                      PROPERTY_LOAN_COLOUR, ADDED_COLOUR, AXIS, BLUE, FLOW_COLOURS, INK,
                                                      INK_SECONDARY, MUTED, NET_COLOUR, OWNER_COLOURS, SURFACE,
                                                      TICKER_COLOURS, TIER_COLOURS, portfolio_palette)
@@ -32,6 +33,12 @@ PEOPLE = {"births": [], "plan": None}
 ZOOM_COUNT = [0]
 SHOWN_PATHS = 300  # funded paths drawn; every path that ran out is drawn as well
 ADDED_LABEL, NET_LABEL = "Added to outside investments (line)", "Net change in wealth (line)"
+OFFSET_LABEL = "Added to offset account, net (line)"
+# Transfers from cash, drawn as dashed lines: the legend's name for each, its title in hover boxes and its colour.
+ADDITIONS = {ADDED_LABEL: ("Added to outside investments", ADDED_COLOUR),
+             OFFSET_LABEL: ("Added to offset account, net", OFFSET_COLOUR[1])}
+# The yearly table's column for each (``retirement_annual``).
+ADDITION_COLUMNS = {ADDED_LABEL: "Added to outside investments", OFFSET_LABEL: "Added to offset account"}
 BAND_NAMES = {"P05": "5th percentile (1 in 20 paths lower)", "P25": "25th percentile", "P50": "Median",
               "P75": "75th percentile", "P95": "95th percentile (1 in 20 paths higher)"}
 
@@ -212,18 +219,21 @@ def accounts(daily, by_person=False):
     The accounts are assets, then an investment property's value and the home you moved into (both in total
     wealth); each loan column appears only when something is
     owed on the path, so the sum of a row is total wealth net of the loans. ``by_person`` groups a couple's accounts by
-    whose they are instead: shared cash, each person's investments and super together, and joint investments.
+    whose they are instead: shared cash, each person's investments and super together, and joint investments. An offset
+    account comes after cash, when it holds something.
     """
+    offset = {"offset_account": OFFSET_COLOUR} if "offset_account" in daily and (daily["offset_account"] > 0.005).any() else {}
     if by_person:
-        names = {"cash": "Shared cash", **owner_names(PEOPLE["plan"])}
-        frame = pd.DataFrame({"cash": daily["cash"], **{who: daily[[f"{name}_{who}" for name in (
-            "outside_investments", "accumulation", "pension")]].sum(axis=1) for who in ("you", "partner")},
-            "joint": daily["outside_investments_joint"]})
+        names = {"cash": "Shared cash", **{column: name for column, (name, _) in offset.items()}, **owner_names(PEOPLE["plan"])}
+        frame = pd.DataFrame({"cash": daily["cash"], **{column: daily[column] for column in offset},
+                              **{who: daily[[f"{name}_{who}" for name in (
+                                  "outside_investments", "accumulation", "pension")]].sum(axis=1) for who in ("you", "partner")},
+                              "joint": daily["outside_investments_joint"]})
         frame = frame[[who for who in names if who != "joint" or (frame["joint"] > 0.005).any()]]
-        colours = {who: (names[who], OWNER_COLOURS[who]) for who in frame}
+        colours = {who: offset.get(who) or (names[who], OWNER_COLOURS[who]) for who in frame}
     else:
-        colours = dict(ACCOUNT_COLOURS)
-        frame = daily[list(ACCOUNT_COLOURS)].copy()
+        colours = {"cash": ACCOUNT_COLOURS["cash"], **offset, **ACCOUNT_COLOURS}
+        frame = daily[list(colours)].copy()
     for column, colour in (("property_value", PROPERTY_COLOUR), ("home_in_wealth", MOVED_HOME_COLOUR)):
         if column in daily and (daily[column] > 0.005).any():
             colours[column] = colour
@@ -555,25 +565,38 @@ def flow_palette():
 
 
 def flow_colour(items, palette=None):
-    palette = {**flow_palette(), NET_LABEL: NET_COLOUR, ADDED_LABEL: ADDED_COLOUR, **(palette or {})}
+    palette = {**flow_palette(), NET_LABEL: NET_COLOUR, **{label: colour for label, (_, colour) in ADDITIONS.items()},
+               **(palette or {})}
     return alt.Color("Flow:N", sort=items, scale=alt.Scale(domain=items, range=[palette[f] for f in items]),
                      legend=alt.Legend(columns=5, symbolType="square"))
 
 
-def additions_layer(frame, x, value="AUD", color=None):
-    """Money moved from pay into outside investments: a dashed line, because it does not change total wealth.
+def additions_frame(by_label: dict) -> pd.DataFrame:
+    """Yearly transfers from cash as one frame (``FY ending``, ``AUD`` and ``Flow``, a label of ``ADDITIONS``)."""
+    return pd.concat([frame[["FY ending", "AUD"]].assign(Flow=label) for label, frame in by_label.items()], ignore_index=True)
 
-    ``color`` optionally encodes a ``Flow`` column so the line joins a chart's legend.
+
+def additions_drawn(frame) -> list:
+    """The labels of ``ADDITIONS`` with any money in ``frame``, in their fixed order."""
+    moved = set(frame.loc[frame["AUD"].abs() > 1e-6, "Flow"])
+    return [label for label in ADDITIONS if label in moved]
+
+
+def additions_layers(frame, x, color=None) -> list:
+    """Money moved from cash into outside investments or an offset account: a dashed line for each, because moving it
+    does not change total wealth.
+
+    ``color`` optionally encodes the ``Flow`` column so the lines join a chart's legend.
     """
-    frame = frame.loc[frame[value].abs() > 1e-6]
-    if frame.empty:
-        return None
-    return alt.Chart(frame).mark_line(color=ADDED_COLOUR, strokeDash=[5, 3], strokeWidth=2,
-                                      point=alt.OverlayMarkDef(shape="square", size=36, color=ADDED_COLOUR, filled=True)).encode(
-        x=x, y=f"{value}:Q",
-        **({"color": color} if color is not None else {}),
-        tooltip=[*year_tooltip(),
-                 alt.Tooltip(f"{value}:Q", title="Added to outside investments", format="$,.0f")])
+    layers = []
+    for label in additions_drawn(frame):
+        title, colour = ADDITIONS[label]
+        part = frame.loc[(frame["Flow"] == label) & (frame["AUD"].abs() > 1e-6)]
+        layers.append(alt.Chart(part).mark_line(color=colour, strokeDash=[5, 3], strokeWidth=2,
+                                                point=alt.OverlayMarkDef(shape="square", size=36, color=colour, filled=True)).encode(
+            x=x, y="AUD:Q", **({"color": color} if color is not None else {}),
+            tooltip=[*year_tooltip(), alt.Tooltip("AUD:Q", title=title, format="$,.0f")]))
+    return layers
 
 
 def hideable(chart, field, names, state, key):
@@ -630,10 +653,10 @@ def cursor_layers(frame, x, cursor, tooltip, first, last):
 
 
 def flow_items(household, additions):
-    """The flows with any money on this path, in their fixed order, and the legend items (the two lines included)."""
+    """The flows with any money on this path, in their fixed order, and the legend items (the lines included)."""
     largest = household.groupby("Flow")["AUD"].apply(lambda v: v.abs().max())
     order = [f for f in flow_palette() if largest.get(f, 0.0) > 1e-6]
-    return order, order + [NET_LABEL] + ([ADDED_LABEL] if (additions["AUD"].abs() > 1e-6).any() else [])
+    return order, order + [NET_LABEL, *additions_drawn(additions)]
 
 
 def fy_span(end_year, first, last, inset=0.16):
@@ -649,7 +672,7 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
 
     ``growth`` is the path's growth of $1 in today's dollars by series (``kinds`` names each a portfolio or a
     ticker); ``daily`` the ledger in today's dollars; ``household`` the yearly flows with taxes folded;
-    ``additions`` the yearly amounts added to outside investments. ``states`` holds the legend state of the markets
+    ``additions`` the yearly transfers from cash (``additions_frame``). ``states`` holds the legend state of the markets
     and flows panels. The panels share the x scale, so a drag or Shift+scroll moves all three, and one hairline
     follows the pointer through all three. With ``group`` the frames summarise a group of paths (median growth
     and balances at month ends, average flows) and the axis titles say so. ``by_person`` stacks a couple's wealth by whose
@@ -739,7 +762,7 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
     order, items = flow_items(household, additions)
     shown = placed(household.loc[household["Flow"].isin(order)])
     net = placed(household.drop_duplicates("FY ending")).assign(Flow=NET_LABEL)
-    additions = placed(additions).assign(Flow=ADDED_LABEL)
+    additions = placed(additions)
     colour = flow_colour(items)
     bars, showing = hideable(alt.Chart(shown).mark_bar(stroke=SURFACE, strokeWidth=0.6, clip=True).encode(
         x=x("Start"), x2="End:T", y=alt.Y("sum(AUD):Q", title=("Average per" if group else "Per") + " year, today's dollars",
@@ -748,21 +771,22 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
     bars = bars.add_params(zoom).properties(name="story_flows_0")
     net_line = alt.Chart(net).mark_line(color=INK, strokeWidth=2, clip=True, point=alt.OverlayMarkDef(color=INK, size=30)).encode(
         x=x("Mid"), y="Net change:Q", color=colour).transform_filter(showing)
-    added = additions_layer(additions, x("Mid"), color=colour)
+    added, lines = additions_layers(additions, x("Mid"), color=colour), additions_drawn(additions)
     table = shown.pivot_table(index="FY ending", columns="Flow", values="AUD", aggfunc="sum").reindex(columns=order).fillna(0.0)
     year_of = months.year + (months.month >= 7)
     by_year = net.set_index("FY ending")
     flow_months = with_period(stamp, year_of).assign(
                                Net=by_year["Net change"].reindex(year_of).to_numpy(),
-                               Added=additions.set_index("FY ending")["AUD"].reindex(year_of).to_numpy(),
+                               **{f"d{i}": additions.loc[additions["Flow"] == label].set_index("FY ending")["AUD"]
+                                  .reindex(year_of).to_numpy() for i, label in enumerate(lines)},
                                **{f"f{i}": table[f].reindex(year_of).to_numpy() for i, f in enumerate(order)})
-    flows = alt.layer(bars, zero_rule(), net_line, *([added.transform_filter(showing)] if added is not None else []),
+    flows = alt.layer(bars, zero_rule(), net_line, *[line.transform_filter(showing) for line in added],
                       *rules, *cursor_layers(flow_months, x, cursor, [
                           *year_tooltip(),
                           alt.Tooltip("Net:Q", title="Net change in wealth", format="$,.0f"),
                           *[alt.Tooltip(f"f{i}:Q", title=f, format="$,.0f") for i, f in enumerate(order)],
-                          *([alt.Tooltip("Added:Q", title="Added to outside investments", format="$,.0f")]
-                            if ADDED_LABEL in items else [])], first, last)
+                          *[alt.Tooltip(f"d{i}:Q", title=ADDITIONS[label][0], format="$,.0f")
+                            for i, label in enumerate(lines)]], first, last)
                       ).properties(height=heights[2])
 
     def titled(panel, text):

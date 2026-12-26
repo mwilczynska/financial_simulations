@@ -91,10 +91,20 @@ growth = 0.04
 # Home loan still owed today (0 = none). Spending above excludes its repayments. Interest accrues daily and is charged
 # monthly; the required repayment is the fortnightly amount that clears the balance in `years` at `interest_rate`,
 # fixed in dollars. extra_share of what would be invested outside super pays the loan down instead (0 to 1).
+# An offset account linked to the loan holds offset_balance today, and offset_share of what would be invested outside
+# super goes into it instead (0 to 1; with extra_share no more than 1) until it holds as much as is owed. Interest is
+# charged on the loan less the account. The money stays yours: it pays bills once cash runs out, before any investment is
+# sold. With outside.saving = "fixed" the fixed amount is still invested, and with any offset_share above 0 all the cash
+# left over goes into the account until retirement. In retirement, from the first of a couple's, "spend" goes on paying
+# bills from it first; "keep" leaves it against the loan and pays from investments, then super, and from it only when
+# nothing else is left.
 balance = 0.0
 interest_rate = 0.06
 years = 25.0
 extra_share = 0.0
+offset_balance = 0.0
+offset_share = 0.0
+offset_in_retirement = "spend"
 
 [investment_property]
 # A residential property you let out (0 value = none). Enter its value, weekly rent and the loan owed today; spending

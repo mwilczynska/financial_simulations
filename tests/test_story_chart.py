@@ -24,7 +24,8 @@ def story():
     years = [2027, 2028, 2029, 2030]
     household = pd.DataFrame([{"FY ending": y, "Flow": flow, "AUD": amount, "Net change": 3e4}
                               for y in years for flow, amount in (("Take-home salary", 8e4), ("Spending", -5e4))])
-    additions = pd.DataFrame({"FY ending": years, "AUD": 2e4})
+    additions = charts.additions_frame({charts.ADDED_LABEL: pd.DataFrame({"FY ending": years, "AUD": 2e4}),
+                                        charts.OFFSET_LABEL: pd.DataFrame({"FY ending": years, "AUD": [3e4, 1e4, 0.0, -2e4]})})
     state = {"hidden": [], "count": 0}
     return charts.path_story(growth, kinds, colours, daily, household, additions, None, {"markets": state, "flows": state})
 

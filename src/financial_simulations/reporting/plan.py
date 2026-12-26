@@ -12,11 +12,11 @@ from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullFormat
 import numpy as np
 import pandas as pd
 
-from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_COLOURS, NET_COLOUR, PHASE_COLOURS,
-                                                     RETIREMENT_COLOURS, TIER_COLOURS, portfolio_palette)
+from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_COLOURS, NET_COLOUR, OFFSET_COLOUR,
+                                                     PHASE_COLOURS, RETIREMENT_COLOURS, TIER_COLOURS, portfolio_palette)
 from financial_simulations.retirement.couples import PEOPLE, PHASES, life_events, named, own, stage_summary
-from financial_simulations.retirement.flows import (account_flows, fold_taxes, household_flows, median_retirement,
-                                                    milestones, path_retirement)
+from financial_simulations.retirement.flows import (OFFSET_ACCOUNT, account_flows, fold_taxes, household_flows,
+                                                    median_retirement, milestones, path_retirement)
 from financial_simulations.retirement.plan import (has_target, holders, is_couple, people_names, retirement_window)
 from financial_simulations.retirement.real import real_daily, real_events
 
@@ -187,8 +187,13 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         if added.abs().max() > 1e-6:
             ax.plot(years, added, color=ADDED_COLOUR, linestyle="--", marker="s", markersize=4, linewidth=1.6,
                     label="Added to outside investments (transfer)")
+        kept = moves.loc[moves["Account"] == OFFSET_ACCOUNT].groupby("FY ending")["AUD"].sum().reindex(years, fill_value=0)
+        if kept.abs().max() > 1e-6:
+            ax.plot(years, kept, color=OFFSET_COLOUR[1], linestyle="--", marker="s", markersize=4, linewidth=1.6,
+                    label="Added to offset account, net (transfer)")
         ax.axhline(0, color="#5f6b73", linewidth=0.8)
-        top, low = max(positive.max(), net.max(), added.max(), 1.0), min(negative.min(), net.min(), -1.0)
+        top = max(positive.max(), net.max(), added.max(), kept.max(), 1.0)
+        low = min(negative.min(), net.min(), kept.min(), -1.0)
         ax.set_ylim(low - 0.08 * (top - low), top + 0.12 * (top - low))
         for _, mark in milestones(plan, daily.index[0].date(), daily.index[-1].date(),
                                   path_retirement(plan, representative)).iterrows():

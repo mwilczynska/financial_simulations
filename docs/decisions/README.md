@@ -80,6 +80,7 @@ Decision records preserve why Financial Simulations makes a material modelling o
 | [0071](0071-couple-tax-and-age-pension.md) | 2026-12-24 | Accepted; implemented and tested; extends 0027 | The rules that look at both people: the seniors offset with its transfer, the family Medicare levy reduction and surcharge, and one Age Pension test paid half to each, with a partner under 67 |
 | [0072](0072-couple-results-in-stages.md) | 2026-12-24 | Accepted; implemented and tested | A couple's results: the household in stages (both working, one retired, both retired) on a timeline with each person, a tab with each person's own figures, and wealth by account or by person |
 | [0073](0073-choose-workers-by-load-and-cheaper-sales.md) | 2026-12-24 | Accepted; implemented and tested; replaces the automatic worker count of 0042 | Runs use half of the processor threads other programs leave free, hand out one job per worker at a time, and sell parcels with less overhead and the same numbers |
+| [0074](0074-offset-account-on-the-home-loan.md) | 2026-12-26 | Accepted; implemented and tested; extends 0052 | An offset account on the home loan takes a chosen share of what would be invested, until it holds as much as is owed; interest is charged on the rest, and in retirement the account is spent first or kept against the loan |
 
 ## When to write a record
 

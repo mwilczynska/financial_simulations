@@ -9,11 +9,11 @@ import streamlit as st
 
 from financial_simulations.reporting.palette import BOLD_SERIES, portfolio_palette
 from financial_simulations.retirement.couples import PEOPLE, own, owner_names
-from financial_simulations.retirement.flows import account_flows, fold_taxes, household_flows
+from financial_simulations.retirement.flows import OFFSET_ACCOUNT, account_flows, fold_taxes, household_flows
 from financial_simulations.retirement.outcomes import TIERS, ending_percentiles
 from financial_simulations.retirement.path_markets import COMBINED_PORTFOLIO, PORTFOLIO, group_markets, path_markets, real_growth
-from financial_simulations.retirement.paths import largest_fall
-from financial_simulations.retirement.plan import called_whose, people_names, slug
+from financial_simulations.retirement.paths import OFFSET, largest_fall
+from financial_simulations.retirement.plan import called_whose, has_offset, people_names, slug
 from financial_simulations.retirement.real import real_daily, real_events, year_deflator
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
@@ -199,9 +199,11 @@ def group_story(run, d, members, label):
         st.caption("This run has no month-end balances or yearly flows to draw.")
         return
     series = series.assign(Accumulation=series["Super and pension"] - series["Pension account"])
+    if OFFSET in series:  # drawn as an account of its own
+        series = series.assign(**{"Outside super": series["Outside super"] - series[OFFSET]})
     # Runs saved before the home loan or the investment property have no such series.
-    optional = {"Mortgage owed": "mortgage", "Investment property": "property_value", "Investment loan owed": "property_loan",
-                "Home you moved into": "home_in_wealth"}
+    optional = {"Mortgage owed": "mortgage", OFFSET: "offset_account", "Investment property": "property_value",
+                "Investment loan owed": "property_loan", "Home you moved into": "home_in_wealth"}
     present = [name for name in optional if name in series]
     middle = series.groupby("Date")[["Outside super", "Accumulation", "Pension account", *present]].median()
     balances = pd.DataFrame({"cash": 0.0, "outside_investments": middle["Outside super"],
@@ -219,14 +221,16 @@ def group_story(run, d, members, label):
                                    **{f"pension_{who}": parts[own("Pension account", who)] for who in PEOPLE},
                                    **{f"accumulation_{who}": parts[own("Super", who)] - parts[own("Pension account", who)]
                                       for who in PEOPLE})
-    balances["total"] = (balances[["cash", "outside_investments", "accumulation", "pension", "property_value",
-                                   "home_in_wealth"]].sum(axis=1)
+    balances["total"] = (balances[["cash", "offset_account", "outside_investments", "accumulation", "pension",
+                                   "property_value", "home_in_wealth"]].sum(axis=1)
                          - balances["mortgage"] - balances["property_loan"])
-    yearly = annual.groupby("FY ending")[flows + ["Net change in wealth", "Added to outside investments"]].mean().reset_index()
+    transfers = {label: column for label, column in charts.ADDITION_COLUMNS.items() if column in annual}
+    yearly = annual.groupby("FY ending")[[*flows, "Net change in wealth", *transfers.values()]].mean().reset_index()
     household = yearly.melt("FY ending", value_vars=flows, var_name="Flow", value_name="AUD")
     household["Flow"] = household["Flow"].str.replace("Flow: ", "", regex=False).map(d.named)
     household["Net change"] = household["FY ending"].map(yearly.set_index("FY ending")["Net change in wealth"])
-    additions = yearly[["FY ending", "Added to outside investments"]].rename(columns={"Added to outside investments": "AUD"})
+    additions = charts.additions_frame({label: yearly[["FY ending", column]].rename(columns={column: "AUD"})
+                                        for label, column in transfers.items()})
     kinds, colours = story_colours(run, stats)
     _, items = charts.flow_items(household, additions)
     with card("groupstory"):
@@ -252,7 +256,9 @@ def group_story(run, d, members, label):
                 "way, especially in the open-ended best and worst groups.\n\n"
                 "**Money in and out (bottom).** Each bar is the **average** of that flow across the group's paths in "
                 "that financial year, unlike the medians above: averages add up, so the bars sum to the average net "
-                "change in wealth (black line). Tax adds income, contributions, fund and Division 296 tax.")
+                "change in wealth (black line). Tax adds income, contributions, fund and Division 296 tax."
+                + (" The gold dashed line is what was put into the offset account, less what bills took out of it."
+                   if OFFSET in series else ""))
 
 
 def story_controls(series, items):
@@ -337,9 +343,14 @@ def flow_frames(run, result, daily):
     household["Flow"] = household["Flow"].map(derived(run).named)
     moves = account_flows(daily, real_events(result.events, start, cpi))
     invested = moves.loc[moves["Flow"] == "Savings invested"] if not moves.empty else moves
-    additions = (invested.groupby("FY ending")["AUD"].sum() if not invested.empty else pd.Series(dtype=float, name="AUD"))
-    additions = additions.reindex(sorted(household["FY ending"].unique()), fill_value=0.0).rename_axis("FY ending").reset_index(name="AUD")
-    return household, moves, additions
+    kept = moves.loc[moves["Account"] == OFFSET_ACCOUNT] if not moves.empty else moves
+
+    def yearly(part):
+        sums = part.groupby("FY ending")["AUD"].sum() if not part.empty else pd.Series(dtype=float, name="AUD")
+        years = sorted(household["FY ending"].unique())
+        return sums.reindex(years, fill_value=0.0).rename_axis("FY ending").reset_index(name="AUD")
+
+    return household, moves, charts.additions_frame({charts.ADDED_LABEL: yearly(invested), charts.OFFSET_LABEL: yearly(kept)})
 
 
 def selected_markets(run, path):
@@ -421,7 +432,9 @@ def path_story(run, d, path, result, daily):
                 "investment losses in bad years and inflation (the buying power wealth lost that year). The black line "
                 "is the net change in total wealth, which equals the sum of the bars. The dashed line is what was "
                 "**added to outside investments**: it moves money from cash into the portfolio, so it is a line "
-                "rather than a bar.\n\n"
+                "rather than a bar."
+                + (" The gold dashed line is what was put into the **offset account**, less what bills took out of it."
+                   if has_offset(run.plan) else "") + "\n\n"
                 "The hairline marks the same month in all three panels, so a market fall can be read straight down "
                 "to its effect on wealth and on that year's investment returns.")
 
@@ -442,16 +455,17 @@ def path_moves(run, d, path, result, daily, marks):
             title = st.segmented_control("Whose accounts", list(names), required=True, label_visibility="collapsed",
                                          key=sticky_choice(result_key(run, "moves_owner"), list(names)))
             whose = names[title]
-        for account in ("Outside investments", "Super (accumulation)", "Account-based pension"):
-            part = moves.loc[moves["Account"] == (own(account, whose) if whose else account)].copy()
+        for account in ("Outside investments", "Super (accumulation)", "Account-based pension", OFFSET_ACCOUNT):
+            shared = account == OFFSET_ACCOUNT  # a couple's one account, whoever is picked above
+            part = moves.loc[moves["Account"] == (own(account, whose) if whose and not shared else account)].copy()
             if part.empty:
-                if whose != "joint":
+                if whose != "joint" and not shared:
                     st.caption(f"{account}: no transfers on this path.")
                 continue
             part = charts.with_period(part)
             flows = sorted(part["Flow"].unique())
             name = "path_moves_" + account.split()[0].lower() + (f"_{whose}" if whose else "")
-            st.markdown(f"**{account}**")
+            st.markdown(f"**{account}**" + (" (shared)" if shared and whose else ""))
             state = legend_controls(name, flows)
             # A fixed colour domain keeps hidden flows in the legend so they can be shown again.
 
@@ -468,7 +482,9 @@ def path_moves(run, d, path, result, daily, marks):
             draw_once((name, id(run), path, tuple(state["hidden"]), state["count"]), bars)
         explain("Outside investments receive your leftover pay and are sold to pay spending and tax; super receives "
                 "contributions (after the 15% tax), pays fund tax and moves into the pension; the pension pays you at "
-                "least the yearly minimum.")
+                "least the yearly minimum."
+                + (" The offset account on your home loan receives spare cash and pays bills when cash runs out; what a "
+                   "shrinking loan no longer needs is taken out to invest." if has_offset(run.plan) else ""))
 
 
 def yearly_table(run, d, result, start):

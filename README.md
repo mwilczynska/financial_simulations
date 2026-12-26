@@ -76,7 +76,7 @@ Returns stay daily throughout. Monthly and annual figures are summaries of daily
 | **Investments outside super** | Individual parcels, capital gains tax, distributions, annual rebalancing, a cash buffer |
 | **Age Pension** | Income and assets tests, deeming, Work Bonus, SAPTO, at the single or the couple rates |
 | **Couples** | Two people with their own tax returns, super and portfolios plus a joint one; different retirement dates and spending in between; family Medicare rules and combined Age Pension tests |
-| **Property** | Your home and its running costs, a home loan with extra repayments, an investment property with rent and its own loan |
+| **Property** | Your home and its running costs, a home loan with an offset account or extra repayments, an investment property with rent and its own loan |
 | **Spending** | Fixed buying power, Guyton–Klinger guardrails, Vanguard ceiling and floor, percentage of wealth, with an optional minimum and maximum |
 
 Rules are sourced for 2026-27 and [recorded with their references](docs/rules/au-2026-27.md). Later years use

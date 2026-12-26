@@ -18,9 +18,9 @@ import numpy as np
 import pandas as pd
 
 from financial_simulations.retirement.couples import PEOPLE, person_outcome, stage_rows
-from financial_simulations.retirement.flows import account_flows, year_spans, yearly_flows
+from financial_simulations.retirement.flows import OFFSET_ACCOUNT, account_flows, year_spans, yearly_flows
 from financial_simulations.retirement.ledger import LedgerResult, run_ledger_branches
-from financial_simulations.retirement.plan import build_inputs, is_couple, retiring_on, wealth_targets
+from financial_simulations.retirement.plan import build_inputs, has_offset, is_couple, retiring_on, wealth_targets
 from financial_simulations.retirement.real import flow_deflator, real_daily, real_events, stock_deflator, year_deflator
 from financial_simulations.rules.au.parameters import UnsupportedRule
 from financial_simulations.rules.au.superannuation import exact_age
@@ -47,14 +47,25 @@ COUPLE_SERIES = (("Cash", ("cash",)),
                  ("Super: partner", ("accumulation_partner", "pension_partner")),
                  ("Pension account: you", ("pension_you",)),
                  ("Pension account: partner", ("pension_partner",)))
+# With an offset account on the home loan (ADR 0074): cash within reach, so it also counts in ``Outside super``.
+OFFSET = OFFSET_ACCOUNT
 # Series shown only when some path has something in them. The home's value is in no wealth total.
-OPTIONAL_SERIES = ("Spendable wealth", "Mortgage owed", "Investment property", "Investment loan owed", "Home value",
+OPTIONAL_SERIES = ("Spendable wealth", "Mortgage owed", OFFSET, "Investment property", "Investment loan owed", "Home value",
                    "Home you moved into", *(name for name, _ in COUPLE_SERIES))
+
+
+def ledger_series(couple: bool, offset: bool) -> tuple:
+    """The month-end series of a ledger: ``(name, daily columns)``."""
+    series = (*SERIES, *COUPLE_SERIES) if couple else SERIES
+    if not offset:
+        return series
+    return (*((name, ("cash", "offset_account", "outside_investments") if name == "Outside super" else columns)
+              for name, columns in series), (OFFSET, ("offset_account",)))
 
 
 def series_of(plan: dict) -> tuple:
     """The month-end series a plan's paths are summarised by: ``(name, daily columns)``."""
-    return (*SERIES, *COUPLE_SERIES) if is_couple(plan) else SERIES
+    return ledger_series(is_couple(plan), has_offset(plan))
 
 
 def largest_fall(daily) -> float:
@@ -83,12 +94,15 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
     """
     couple = result.partner_annual is not None
     nominal, annual = result.daily, result.annual
+    offset = "offset_account" in nominal
     daily = real_daily(nominal, cpi)
     first, last = daily.index[0].date(), daily.index[-1].date()
     dates = daily.index.date  # built once: each call converts the whole index
     step = lambda fy_ending: year_deflator(fy_ending, first, cpi)
     outside = daily["cash"] + daily["outside_investments"]
-    totals = {name: daily[list(columns)].sum(axis=1) for name, columns in ((*SERIES, *COUPLE_SERIES) if couple else SERIES)}
+    if offset:
+        outside = outside + daily["offset_account"]
+    totals = {name: daily[list(columns)].sum(axis=1) for name, columns in ledger_series(couple, offset)}
     # Each month's last day. The frame has a row for every calendar day, so this is the month-end resample.
     months = daily.index.year * 12 + daily.index.month
     month_ends = np.flatnonzero(np.r_[months[1:] != months[:-1], True])
@@ -96,7 +110,8 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
     shortfall_days = daily.index[daily["shortfall"] > 0]
     depleted = daily.index[(outside <= 1.0) & (dates > first)]
     flow_columns = ["spending_paid", "tax_paid", "division_296", "shortfall", "pension_payments", "lump_sums", "age_pension",
-                    "mortgage_interest", "rent", "property_costs", "property_interest", "home_costs", "rent_paid"]
+                    "mortgage_interest", "rent", "property_costs", "property_interest", "home_costs", "rent_paid",
+                    *(["interest_saved"] if offset else [])]
     # Financial-year sums, grouped by the year each day falls in (pandas' compensated group sum, as a resample uses).
     spans = year_spans(daily.index)
     fy = np.repeat([year for year, _, _ in spans], [end - begin for _, begin, end in spans])
@@ -130,11 +145,13 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
                      "Rent paid": float(values["rent_paid"]), "Rent": float(values["rent"]),
                      "Property costs": float(values["property_costs"]),
                      "Investment loan interest": float(values["property_interest"]),
+                     **({"Interest saved by offset": float(values["interest_saved"])} if offset else {}),
                      "Withdrawal rate": withdrawal / opening_nominal if retired and opening_nominal > 1 else np.nan})
     # The whole transfers table, although only one of its flows is used: pandas' grouped sum of that flow differs in
     # the last bits when the table's other rows are left out (found under ADR 0062).
     moves = account_flows(daily, real_events(result.events, first, cpi))
     added = moves.loc[moves["Flow"] == "Savings invested"].groupby("FY ending")["AUD"].sum()
+    into_offset = moves.loc[moves["Account"] == OFFSET_ACCOUNT].groupby("FY ending")["AUD"].sum()
     # Each year's money in and out on this path, so the app can show medians across paths.
     for row, year in zip(rows, yearly_flows(daily, inflation=True)):
         # In the flows' alphabetical order, the order of this row's columns since they came from a pivot table. Adding
@@ -145,6 +162,8 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
         row["Wealth at end of year"] = year["Closing"]
         # A transfer from cash, not a change in total wealth, so it is kept apart from the flows above.
         row["Added to outside investments"] = float(added.get(row["FY ending"], 0.0))
+        if offset:
+            row["Added to offset account"] = float(into_offset.get(row["FY ending"], 0.0))  # less what bills took out
     retired_rates = [r["Withdrawal rate"] for r in rows if r["Full retired year"] and np.isfinite(r["Withdrawal rate"])]
     spending = _retirement_spending(result, nominal, rows, retire, first, cpi)
     at_retirement = daily.loc[dates <= retire, "total"]
@@ -162,6 +181,8 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
     reachable = (sum(end_row[f"accumulation_{who}"] for who in PEOPLE if bool(end_row[f"super_accessible_{who}"])) if couple
                  else end_row["accumulation"] if bool(end_row["super_accessible"]) else 0.0)
     available = end_row["cash"] + end_row["outside_investments"] + end_row["pension"] + reachable
+    if offset:
+        available += end_row["offset_account"]
     settles = owed_nominal <= available + 1.0
     end_price = float(stock_deflator([nominal.index[-1]], nominal.index[0], cpi)[0])
     pension_start = daily.index[daily["pension"] > 0]
@@ -195,6 +216,9 @@ def _summarise(path: int, result: LedgerResult, retire: date, cpi: float, plan: 
                "Mortgage interest": float(daily["mortgage_interest"].sum()),
                "Mortgage owed at end": float(daily["mortgage"].iloc[-1]),
                "Mortgage paid off": _paid_off(daily["mortgage"]),
+               **({"Mortgage fully offset": _covered(nominal["mortgage"], nominal["offset_account"]),
+                   "Interest saved by offset": float(daily["interest_saved"].sum()),
+                   "Offset account at end": float(daily["offset_account"].iloc[-1])} if offset else {}),
                "Home costs": float(daily["home_costs"].sum()),
                "Home value at end": float(daily["home_value"].iloc[-1]),
                "Rent paid": float(daily["rent_paid"].sum()),
@@ -231,6 +255,13 @@ def _paid_off(owed: pd.Series) -> str:
         return ""
     clear = owed.index[owed.to_numpy() <= 0]
     return str(clear[0].date()) if len(clear) else ""
+
+
+def _covered(owed: pd.Series, offset: pd.Series) -> str:
+    """The first day the offset account holds what is owed on the home loan (to the dollar), or the loan is repaid;
+    empty if neither happens."""
+    covered = owed.index[offset.to_numpy() >= owed.to_numpy() - 1.0]
+    return str(covered[0].date()) if len(covered) else ""
 
 
 def _retirement_spending(result, nominal, rows, retire, first, cpi):

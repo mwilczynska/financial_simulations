@@ -50,7 +50,7 @@ once. A partner's or joint mix left empty is the first person's mix, and follows
 | The joint portfolio | Both equally | Half each |
 | Cash | The household | Interest half each |
 | Investment property and its loan | By the entered share | Rent, interest, costs and losses by that share |
-| Home, home loan, other assets | The household | – |
+| Home, home loan and its offset account, other assets | The household | – |
 
 ## Saving
 
@@ -85,11 +85,13 @@ retired all spare cash is invested as above.
 A payment due (a loan repayment, housing cost, spending or tax) is met from, in order:
 
 1. cash;
-2. extra home loan repayments drawn back (not for loan repayments or an investment property's costs);
-3. every outside portfolio in proportion to its value; within one, across tickers by value, and within a ticker the parcel
+2. an offset account on the home loan ([home loan](home-loan.md#the-offset-account)); from the first retirement it comes last
+   instead if the plan keeps it against the loan;
+3. extra home loan repayments drawn back (not for loan repayments or an investment property's costs);
+4. every outside portfolio in proportion to its value; within one, across tickers by value, and within a ticker the parcel
    with the lowest taxable gain per dollar first ([parcel selection](retirement-ledger.md#parcel-selection));
-4. the accumulation balances of whoever has reached super, in proportion;
-5. extra payments from the pensions, in proportion.
+5. the accumulation balances of whoever has reached super, in proportion;
+6. extra payments from the pensions, in proportion.
 
 What is left is a shortfall. When both tax returns settle on one day and one is a refund, the refund is received first.
 
@@ -274,3 +276,4 @@ person's portfolio on it. Files name people by place, so results do not depend o
 ## Revision history
 
 - 2026-12-24: first version, with the implementation.
+- 2026-12-26: the home loan's offset account in the order of paying (ADR 0074).

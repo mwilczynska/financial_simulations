@@ -11,8 +11,8 @@ from financial_simulations.retirement.couples import PEOPLE, named, own
 from financial_simulations.retirement.flows import fold_tax_columns, median_retirement, milestones, path_retirement
 from financial_simulations.retirement.outcomes import (full_age_pension_by_year, path_groups, path_outcomes,
                                                        retirement_ages, state_shares, yearly_states)
-from financial_simulations.retirement.plan import (called_whose, has_target, holders, is_are, is_couple, people_names,
-                                                   retirement_window)
+from financial_simulations.retirement.plan import (called_whose, has_offset, has_target, holders, is_are, is_couple,
+                                                   people_names, retirement_window)
 from financial_simulations.retirement.strategy_results import STRATEGY_NAMES
 from financial_simulations.rules.au.age_pension import maximum_rate
 from financial_simulations.rules.au.parameters import load_ruleset
@@ -201,6 +201,20 @@ def spending_words(plan, date_words) -> tuple:
     return start, how, (f" Limits: {' and '.join(bounds)} a year (today's dollars, rising with inflation)." if bounds else "")
 
 
+def offset_words(plan):
+    """An offset account's place in the order that retirement's bills are paid from: before investments, or last."""
+    first = has_offset(plan) and plan["mortgage"].get("offset_in_retirement") != "keep"
+    return "the offset account on your home loan, then " if first else ""
+
+
+def offset_kept(plan):
+    """What to add about an offset account that bills reach last, once someone has retired."""
+    if not has_offset(plan) or plan["mortgage"].get("offset_in_retirement") != "keep":
+        return ""
+    return ((" From the day the first of you retires" if is_couple(plan) else " In retirement")
+            + " the offset account is kept against your home loan and pays only when nothing else can.")
+
+
 def couple_strategy_text(plan):
     """``strategy_text`` for a couple: when each retires, the three spending amounts and where the money comes from."""
     from financial_simulations.ui.people import stage_dates_text
@@ -219,10 +233,10 @@ def couple_strategy_text(plan):
     return (f"{stage_dates_text(plan)}\n\n**Spending** is \\${spending['annual']:,.0f} a year now"
             + (f", {between} while one of you still works," if both else "")
             + f" and, once you have both retired, starts at {start}. {how}{bounds}"
-            + "\n\n**Where it comes from:** pay and cash first, then your outside investments (every portfolio in proportion to "
-              "its size, selling the holdings with the smallest taxable gain first, with capital gains tax), then super: "
-            + ", and ".join(supers) + ". Dates are for the latest retirement ages. From 67 the means-tested Age Pension adds "
-              "income to each of you when what you hold together is low enough.")
+            + f"\n\n**Where it comes from:** pay and cash first, then {offset_words(plan)}your outside investments (every "
+              "portfolio in proportion to its size, selling the holdings with the smallest taxable gain first, with capital gains tax), then super: "
+            + ", and ".join(supers) + ". Dates are for the latest retirement ages." + offset_kept(plan)
+            + " From 67 the means-tested Age Pension adds income to each of you when what you hold together is low enough.")
 
 
 def strategy_text(plan):
@@ -247,12 +261,12 @@ def strategy_text(plan):
                 + f", and on {retire:%d %B %Y} (age {latest}) at the latest. Each market path has its "
                 "own retirement date; the dates below are for retiring at the latest age.")
     return (f"{when} Retirement spending starts at {start}. {how}"
-            + bounds + f"\n\n**Where it comes from:** cash first, then your outside investments (selling the holdings with the "
-            f"smallest taxable gain first, with capital gains tax), then super from {access:%d %B %Y}"
+            + bounds + f"\n\n**Where it comes from:** cash first, then {offset_words(plan)}your outside investments (selling "
+            f"the holdings with the smallest taxable gain first, with capital gains tax), then super from {access:%d %B %Y}"
             + (f", with your super moved into an account-based pension on "
                f"{max(birthday(born.isoformat(), pension), access):%d %B %Y} paying at least the legal minimum"
                if pension else "")
-            + ". From 67 the means-tested Age Pension adds income when your assets and income are low enough.")
+            + f".{offset_kept(plan)} From 67 the means-tested Age Pension adds income when your assets and income are low enough.")
 
 
 def kept_tabs(name, labels):
