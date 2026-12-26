@@ -1,6 +1,7 @@
 """Browser app for editing, importing, exporting and running a retirement plan.
 
-Launch with ``financial-simulations ui`` (or ``streamlit run`` on this file).
+Launch with ``financial-simulations ui`` (which runs ``serve.py``), or while working on the app with ``streamlit run``
+on this file, which reloads it whenever a file changes.
 The plan dictionary in session state is the single source of truth: the Plan
 page edits it, the plan menu imports and exports it, and Run writes one folder,
 output/plans/<plan-name>/. A bar that stays on screen holds the pages, the plan
@@ -14,8 +15,8 @@ import streamlit as st
 
 from financial_simulations.retirement.outcomes import PATH_GROUPS, ending_percentiles, group_members  # noqa: F401
 from financial_simulations.retirement.paths import warm_pool
-from financial_simulations.retirement.plan import (PlanError, default_plan, load_plan_text, normalize_plan, plan_to_json,
-                                                   plan_to_toml, slug)
+from financial_simulations.retirement.plan import (PlanError, default_plan, is_couple, load_plan_text, normalize_plan,
+                                                   people_names, plan_to_json, plan_to_toml, slug)
 from financial_simulations.retirement.run_plan import run_plan
 from financial_simulations.rules.au.parameters import UnsupportedRule
 from financial_simulations.ui import charts, inputs, method_page, more_pages, outcomes_page, paths_page
@@ -83,6 +84,48 @@ def save_plan(valid, path):
     st.session_state.flash = f"Saved {path}."
 
 
+def saved_already(target, valid):
+    """Whether the saved file already holds the plan on screen."""
+    try:
+        return plan_to_toml(load_plan_text(target.read_text(encoding="utf-8"), target.name)) == plan_to_toml(valid)
+    except (PlanError, UnicodeDecodeError, OSError):
+        return False
+
+
+def import_plan(valid):
+    """Open the plan in a file from anywhere on the computer, and say what the file held. The file is only read."""
+    upload = st.file_uploader("Plan file to open (.toml or .json)", type=["toml", "json"], key=key("upload"))
+    if upload is None:
+        return
+    try:
+        loaded = load_plan_text(upload.getvalue().decode("utf-8"), upload.name)
+    except (PlanError, UnicodeDecodeError) as exc:
+        st.error(f"Could not import {upload.name}: {exc}")
+        return
+    # The file's name need not be its plan's. Unsaid, a file that held the plan already open seemed not to load at all.
+    same = valid is not None and plan_to_toml(loaded) == plan_to_toml(valid)
+    name = loaded["plan"]["name"].replace("$", "\\$")
+    note = (f"Imported from `{upload.name}`: **{name}**, a plan for "
+            f"{' and '.join(people_names(loaded)) if is_couple(loaded) else 'one person'}."
+            + (" It is the same plan that was already open, so nothing has changed." if same else ""))
+    load_into_session(loaded, f"Imported {upload.name}.")
+    st.session_state.plan_file = None
+    st.session_state.imported = note
+    st.rerun()
+
+
+def download_plan(valid):
+    """The plan on screen as a new file from the browser: a section of its own, because it is easily taken for the import."""
+    if valid is None:
+        st.info("Fix the plan's problems before downloading it.")
+        return
+    st.caption("Writes a copy of the plan on screen. If the browser asks where to put it, give it a new name: picking "
+               "an existing plan file replaces the plan in it.")
+    name = slug(valid["plan"]["name"])
+    st.download_button("Download as TOML", plan_to_toml(valid), f"{name}.toml", "application/toml", width="stretch")
+    st.download_button("Download as JSON", plan_to_json(valid), f"{name}.json", "application/json", width="stretch")
+
+
 def plan_menu(plan, valid, run):
     """The plan's name and file: save (with its results if ticked), rename, open plans or saved results, import,
     download and reset."""
@@ -90,6 +133,7 @@ def plan_menu(plan, valid, run):
     plan["plan"]["name"] = st.text_input("Plan name", plan["plan"]["name"], key=key("name"),
                                          help="Also the file name: saving writes plans/<plan-name>.toml.")
     current = st.session_state.get("plan_file")
+    notice(st.session_state.get("imported") if current is None else None, "info")
     if valid is None:
         st.info("Fix the plan's problems before saving.")
     else:
@@ -113,8 +157,12 @@ def plan_menu(plan, valid, run):
             st.rerun()
         if renaming:
             st.caption(f"**Save** keeps `{current}` and writes `{target.name}` as a copy; **Rename** replaces it.")
-        elif target.exists() and current != target.name:
-            st.warning(f"`{target.name}` already exists; Save will overwrite it.")
+        if target.exists() and current != target.name:
+            if saved_already(target, valid):
+                st.caption(f"`{target.name}` already holds this same plan.")
+            else:
+                st.warning(f"Another plan is already saved as `{target.name}`, and would be replaced. To keep both, change "
+                           "the plan's name first.")
     saved = sorted(PLANS_DIR.glob("*.toml")) + sorted(PLANS_DIR.glob("*.json")) if PLANS_DIR.exists() else []
     if saved:
         names = [f.name for f in saved]
@@ -130,19 +178,10 @@ def plan_menu(plan, valid, run):
             except PlanError as exc:
                 st.error(str(exc))
     saved_results.open_saved_results()
-    with st.expander("Import or download a plan file"):
-        upload = st.file_uploader("Import a plan (.toml or .json)", type=["toml", "json"], key=key("upload"))
-        if upload is not None:
-            try:
-                load_into_session(load_plan_text(upload.getvalue().decode("utf-8"), upload.name), f"Imported {upload.name}.")
-                st.session_state.plan_file = None
-                st.rerun()
-            except (PlanError, UnicodeDecodeError) as exc:
-                st.error(f"Could not import {upload.name}: {exc}")
-        if valid is not None:
-            name = slug(valid["plan"]["name"])
-            st.download_button("Download as TOML", plan_to_toml(valid), f"{name}.toml", "application/toml", width="stretch")
-            st.download_button("Download as JSON", plan_to_json(valid), f"{name}.json", "application/json", width="stretch")
+    with st.expander("Import a plan file", icon=":material/upload_file:"):
+        import_plan(valid)
+    with st.expander("Download this plan", icon=":material/download:"):
+        download_plan(valid)
     if st.button("Start again from the example plan", width="stretch", key="reset_plan"):
         load_into_session(default_plan(), "Loaded the example plan.")
         st.session_state.plan_file = None
@@ -197,6 +236,9 @@ def main():
     if message:
         st.toast(message)
     plan = st.session_state.plan
+    # The name box is drawn after the plan is checked: take a new name now, so that the bar, the file name and the
+    # warning about another plan's file are those of the name just typed.
+    plan["plan"]["name"] = st.session_state.get(key("name"), plan["plan"]["name"])
     start_ledger_workers(plan["market"]["retirement_paths"], calculation_cores())
     try:
         valid, problems = normalize_plan(plan), []
@@ -246,4 +288,5 @@ def main():
         method_page.page(run)
 
 
-main()
+if __name__ == "__main__":
+    main()

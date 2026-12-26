@@ -9,8 +9,8 @@ import pytest
 
 from financial_simulations.data.plan_markets import load_plan_markets
 from financial_simulations.retirement.analysis import analyse_portfolios, target_observations
-from financial_simulations.retirement.plan import (PlanError, build_inputs, default_plan, horizon, load_plan_text,
-                                                   normalize_plan, plan_to_json, plan_to_toml)
+from financial_simulations.retirement.plan import (PlanError, build_inputs, default_plan, example_partner, horizon,
+                                                   load_plan_text, normalize_plan, plan_to_json, plan_to_toml)
 from financial_simulations.retirement.run_plan import run_plan
 
 
@@ -264,6 +264,90 @@ def test_browser_app_runs_draws_every_page_and_saves_and_opens_results(tmp_path,
     app.number_input(key=f"retirement_paths__{app.session_state.version}").set_value(4).run()
     app.run()  # the menu is drawn before the Plan page applies an edit, so it shows on the next rerun
     assert app.checkbox(key="save_results_too").disabled and not app.checkbox(key="save_results_too").value
+
+
+@pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
+                    reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
+def test_app_imports_a_plan_and_says_which_one_the_file_held(tmp_path, monkeypatch, processed_fixture):
+    """A file's name need not be its plan's, so the menu names the plan that was imported; and it says so before a save
+    would replace another plan."""
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("FINANCIAL_DATASETS_PROCESSED", str(processed_fixture))
+    monkeypatch.setenv("FINANCIAL_SIMULATIONS_WORKERS", "1")
+    monkeypatch.chdir(tmp_path)
+
+    def plan_named(name, spending=80000.0, partner=False):
+        raw = default_plan()
+        raw["plan"]["name"], raw["spending"]["annual"] = name, spending
+        if partner:
+            raw["person"]["name"], raw["partner"] = "Alex", example_partner()
+            raw["partner"]["person"]["name"] = "Sam"
+        return normalize_plan(raw)
+
+    def imported():
+        return " ".join(box.value for box in app.info if box.value.startswith("Imported from"))
+
+    def taken():
+        return [box.value.split(",")[0] for box in app.warning if box.value.startswith("Another plan is already saved")]
+
+    def give(filename, content):
+        app.file_uploader[0].set_value((filename, content, "text/plain")).run()
+        assert not app.exception
+        return imported()
+
+    (tmp_path / "plans").mkdir()
+    saved = {"golden-years.toml": plan_named("Golden years"), "two-of-us.toml": plan_named("Two of us", partner=True)}
+    for file, plan in saved.items():
+        (tmp_path / "plans" / file).write_text(plan_to_toml(plan), encoding="utf-8")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "src" / "financial_simulations" / "ui" / "app.py"),
+                            default_timeout=120)
+    app.run()
+    assert {"Import a plan file", "Download this plan"} <= {box.label for box in app.expander}  # never one for the other
+    app.button(key="open_plan").click().run()
+    assert app.session_state.plan_file == "golden-years.toml" and not imported()
+    # A plan from elsewhere replaces the one on screen; so does the next one, as JSON.
+    note = give("kept-elsewhere.toml", plan_to_toml(plan_named("Beach house $2m", 91000.0)).encode())
+    assert note == "Imported from `kept-elsewhere.toml`: **Beach house \\$2m**, a plan for one person."
+    assert app.session_state.plan["spending"]["annual"] == 91000 and app.session_state.plan_file is None
+    note = give("another.json", plan_to_json(saved["two-of-us.toml"]).encode())
+    assert note == "Imported from `another.json`: **Two of us**, a plan for Alex and Sam."
+    assert app.session_state.plan == saved["two-of-us.toml"] and not taken()
+    assert any(c.value == "`two-of-us.toml` already holds this same plan." for c in app.caption)
+    # A file whose name says one thing and whose contents are the plan already open: it loaded, though nothing moved.
+    note = give("golden-years.toml", plan_to_toml(saved["two-of-us.toml"]).encode())
+    assert "**Two of us**" in note and note.endswith("the same plan that was already open, so nothing has changed.")
+    # What cannot be read leaves the plan alone and says why.
+    give("broken.toml", b"not = [a plan")
+    assert any("Could not import broken.toml" in e.value and "could not be read as TOML" in e.value for e in app.error)
+    assert app.session_state.plan == saved["two-of-us.toml"]
+    # A name another saved plan has is pointed out as soon as it is typed, before anything is saved over it.
+    app.text_input(key=f"name__{app.session_state.version}").set_value("Golden years").run()
+    assert taken() == ["Another plan is already saved as `golden-years.toml`"]
+    app.text_input(key=f"name__{app.session_state.version}").set_value("Ours").run()
+    assert not taken()
+    app.button(key="save_plan").click().run()
+    assert app.session_state.plan_file == "ours.toml" and (tmp_path / "plans" / "ours.toml").exists() and not imported()
+    assert (tmp_path / "plans" / "golden-years.toml").read_text(encoding="utf-8") == plan_to_toml(saved["golden-years.toml"])
+    # One person's plan is recognised as the saved one too.
+    give("again.toml", plan_to_toml(saved["golden-years.toml"]).encode())
+    assert not taken() and any(c.value == "`golden-years.toml` already holds this same plan." for c in app.caption)
+
+
+def test_ui_command_starts_an_app_that_ignores_file_changes(monkeypatch):
+    """The app's files can be updated while it is open: Streamlit must not reload them under the session."""
+    import subprocess
+
+    from financial_simulations.cli import main
+
+    commands = []
+    monkeypatch.setattr(subprocess, "call", lambda command, env=None: commands.append(command) or 0)
+    assert main(["ui", "--port", "8599"]) == 0
+    (command,) = commands
+    script = Path(command[command.index("run") + 1])
+    assert script.name == "serve.py" and script.exists() and command[command.index("--server.port") + 1] == "8599"
+    assert command[command.index("--server.fileWatcherType") + 1] == "none"
 
 
 def test_35_year_path_runs_to_the_end_with_monthly_bands(processed_fixture):

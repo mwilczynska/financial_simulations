@@ -216,4 +216,3 @@ def life_events(plan: dict, start: date, end: date, retire: dict | None = None) 
                              "Age from": age_on(born, reached), "Age to": age_on(born, finish)})
                 reached = finish
     return pd.DataFrame(rows, columns=["Person", "Phase", "From", "To", "Age from", "Age to"])
-

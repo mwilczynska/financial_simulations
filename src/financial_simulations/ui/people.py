@@ -272,4 +272,3 @@ def stage_dates_text(plan) -> str:
         else:
             parts.append(f"{name} {verb} on {when:%d %B %Y} (age {latest})")
     return ". ".join(parts) + "."
-

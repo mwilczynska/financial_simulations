@@ -40,7 +40,7 @@ def main(argv=None) -> int:
 
         import os
 
-        app = Path(__file__).resolve().parent / "ui" / "app.py"
+        app = Path(__file__).resolve().parent / "ui" / "serve.py"
         # The app's numerical work is vectorised over paths, not large matrix algebra, so a few maths-library
         # threads are enough; the default reserves a buffer per CPU thread (about 0.8 GB on a 32-thread machine).
         env = {**os.environ, **{name: os.environ.get(name, "4") for name in
@@ -51,8 +51,8 @@ def main(argv=None) -> int:
         theme = [part for name, value in STREAMLIT_THEME.items()
                  for part in (f"--theme.{name}", json.dumps(value) if isinstance(value, (list, bool)) else str(value))]
         return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app), "--server.port", str(args.port),
-                                "--server.headless", "true", "--browser.gatherUsageStats", "false",
-                                "--client.toolbarMode", "minimal", *theme], env=env)
+                                "--server.headless", "true", "--server.fileWatcherType", "none",
+                                "--browser.gatherUsageStats", "false", "--client.toolbarMode", "minimal", *theme], env=env)
     try:
         if args.command in ("paired", "holdout"):
             from financial_simulations import studies

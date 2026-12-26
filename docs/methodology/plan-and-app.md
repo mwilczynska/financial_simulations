@@ -422,8 +422,18 @@ month and day fields.
 **Saving plans.** The *Plan* menu in the top bar holds the plan name, which is also the file
 name. **Save** writes `plans/<plan-name>.toml` and shows which file the app is
 working on. After a name change, **Rename** writes the new file and removes
-the old one; **Save** keeps both. **Open** loads a saved plan. Import and
-browser download sit in an expander.
+the old one; **Save** keeps both. **Open** loads a saved plan. As soon as a name
+that another saved plan has is typed or imported, the menu says that saving would
+replace that plan (or that the file already holds this same plan).
+
+**Import a plan file** opens a plan from anywhere on the computer; the file is only
+read. The menu then names the file, the plan it held and whom that plan is for,
+because a file's name need not be its plan's. A file that holds the plan already open
+changes nothing on the page, and without that note it looks as if it did not load.
+**Download this plan** writes the plan on screen to a new file through the browser.
+The two are separate sections with their own names: side by side in one section, a
+download is easily taken for an import, and a browser that asks where to save then
+replaces the very file that was meant to be opened.
 
 ### Saved results
 
@@ -1136,4 +1146,5 @@ Revision history: 2026-10-28 version 1 plan and browser app under ADR 0016;
 results under ADR 0017. 2026-11-02, future calendar at the history's observation density and the
 requested end as the ledger's accounting end (ADR 0034). 2026-11-13, the Method page as a technical summary
 (ADR 0058). 2026-12-24, schema version 5 with a partner and a joint portfolio (ADR 0070), a couple's results
-(ADR 0072) and workers chosen by the computer's load (ADR 0073).
+(ADR 0072) and workers chosen by the computer's load (ADR 0073). 2026-12-26, import and download as separate
+sections, and an app that reads its code once when it starts.

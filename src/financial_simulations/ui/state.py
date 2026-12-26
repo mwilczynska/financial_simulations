@@ -83,6 +83,7 @@ def load_into_session(plan, message):
     st.session_state.flash = message
     st.session_state.page = "Plan"
     st.session_state.pop("_sticky", None)
+    st.session_state.pop("imported", None)  # the Plan menu's note about the last imported file
 
 
 def cached_market(tickers, currency):
