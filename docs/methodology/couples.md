@@ -215,7 +215,8 @@ and is in none.)
 
 **Each person's figures** come from their own columns of the daily ledger (`salary_you`, `accumulation_partner`,
 `outside_investments_joint` and so on), converted to today's dollars like the household's. The household's column is always
-the sum of its parts.
+the sum of its parts. Super and outside investments *at retirement* are the balances at the close of the day that person retires,
+or of the first day for someone who already has. A joint portfolio's is from the day the household retires.
 
 **Wealth can be stacked three ways** ([ADR 0075](../decisions/0075-every-split-of-a-couples-wealth.md)): by account (cash, an
 offset account, outside investments, super, pension), by person (shared cash, everything of each person's, joint investments), or
@@ -282,4 +283,4 @@ person's portfolio on it. Files name people by place, so results do not depend o
 
 - 2026-12-24: first version, with the implementation.
 - 2026-12-26: the home loan's offset account in the order of paying (ADR 0074); wealth by person and account (ADR 0075); an
-  offset account on an investment property's loan (ADR 0076).
+  offset account on an investment property's loan (ADR 0076); outside investments at retirement among each person's figures.

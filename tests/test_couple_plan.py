@@ -16,6 +16,7 @@ from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, Pl
                                                    holders, is_couple, joint_used, latest_retirement, load_plan_text,
                                                    normalize_plan, people_names, plan_to_json, plan_to_toml, portfolio_plan,
                                                    wealth_targets, with_partner)
+from financial_simulations.retirement.real import real_daily
 from financial_simulations.retirement.run_plan import run_plan
 
 
@@ -179,6 +180,12 @@ def test_each_persons_figures_add_up_to_the_households(couple_run):
     both = lambda measure, *who: sum(paths[own(measure, each)] for each in who or ("you", "partner"))
     np.testing.assert_allclose(both("Super at end"), paths["Ending super and pension"], rtol=1e-9)
     assert (both("Outside investments at end", "you", "partner", "joint") < paths["Ending outside wealth"] + 1e-6).all()
+    # At retirement: each person's own balances on the day they stop, and the joint portfolio on the day the second of them does.
+    daily = real_daily(couple_run.result.daily, 0.03)
+    path = paths.loc[paths["Path"] == couple_run.representative_path].iloc[0]
+    for who, day in (("you", "2027-09-15"), ("partner", "2035-04-20"), ("joint", "2035-04-20")):
+        held = daily.loc[day, f"outside_investments_{who}"]
+        assert path[own("Outside investments at retirement", who)] == held > 0
     np.testing.assert_allclose(both("Age Pension received"), paths["Age Pension received"], rtol=1e-9)
     np.testing.assert_allclose(both("Personal tax assessed"), paths["Personal tax assessed"], rtol=1e-9)
     np.testing.assert_allclose(both("Super fund tax"), paths["Fund tax"], rtol=1e-9)
@@ -356,6 +363,13 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     assert not app.exception
     table = app.dataframe[0].value
     assert list(table.columns) == ["Measure", "Alex", "Sam", "Joint"]
+    assert all(table.set_index("Measure").loc["Outside investments at retirement"].str.startswith("$"))
+    assert table["Joint"].map(bool).sum() == 2  # joint investments at retirement and at the end; every other row is a person's own
+    # A result saved before that figure was worked out is shown without its row.
+    paths = app.session_state.result.retirement_paths
+    from financial_simulations.ui.people import own_table
+    before = own_table(plan, paths.drop(columns=[c for c in paths if c.startswith("Outside investments at retirement")]))
+    assert before["Measure"].tolist() == [m for m in table["Measure"] if m != "Outside investments at retirement"]
     assert "Offset account" in app.get("vega_lite_chart")[-1].proto.spec  # who holds what
     app.session_state["owner_view__0"] = "By person and account"
     app.run()

@@ -119,25 +119,32 @@ def stage_rows(path: int, plan: dict, result, daily: pd.DataFrame) -> list:
 
 
 def person_outcome(result, plan: dict, daily: pd.DataFrame, cpi_step) -> dict:
-    """Each person's own figures on one path, in today's dollars: when they retire and reach super, and their super,
-    pay, tax and Age Pension. ``cpi_step`` gives a financial year's price step (``real.year_deflator``)."""
+    """Each person's own figures on one path, in today's dollars: when they retire and reach super, and their super, outside
+    investments, pay, tax and Age Pension. A joint portfolio's are among them, at retirement on the day the household retires.
+    ``cpi_step`` gives a financial year's price step (``real.year_deflator``)."""
     start = daily.index[0].date()
     out = {"Household retirement date": max(start, result.household_retired).isoformat() if result.household_retired else ""}
     dates = daily.index.date
-    joint = "outside_investments_joint" in daily and daily["outside_investments_joint"].to_numpy()[-1]
+    joint = daily["outside_investments_joint"].to_numpy() if "outside_investments_joint" in daily else np.zeros(len(daily))
+
+    def at_close(day, balance):
+        """A balance at the close of a day, or nothing when the path ends before it."""
+        return float(balance[np.searchsorted(dates, day, side="right") - 1]) if day <= dates[-1] else np.nan
+
     for who, holder, annual, when in zip(PEOPLE, holders(plan), (result.annual, result.partner_annual),
                                          (result.retirement_date, result.partner_retirement_date)):
         born = holder["person"]["date_of_birth"]
         retired = max(start, when)
         own_super = daily[f"accumulation_{who}"].to_numpy() + daily[f"pension_{who}"].to_numpy()
-        at = np.searchsorted(dates, retired, side="right") - 1
+        own_outside = daily[f"outside_investments_{who}"].to_numpy()
         paid = np.flatnonzero(daily[f"age_pension_{who}"].to_numpy() > 0)
         drawn = daily[f"pension_payments_{who}"].to_numpy() + daily[f"lump_sums_{who}"].to_numpy()
         out.update({
             own("Retirement date", who): retired.isoformat(), own("Retirement age", who): exact_age(born, retired),
-            own("Super at retirement", who): float(own_super[at]) if retired <= dates[-1] else np.nan,
+            own("Super at retirement", who): at_close(retired, own_super),
             own("Super at end", who): float(own_super[-1]),
-            own("Outside investments at end", who): float(daily[f"outside_investments_{who}"].iloc[-1]),
+            own("Outside investments at retirement", who): at_close(retired, own_outside),
+            own("Outside investments at end", who): float(own_outside[-1]),
             own("Take-home pay", who): float(daily[f"salary_{who}"].sum()),
             own("Personal tax assessed", who): float(sum((year["assessment"].net_tax + year["assessment"].division_293_tax)
                                                          / cpi_step(int(year["financial_year"][:4]) + 1) for year in annual)),
@@ -146,10 +153,11 @@ def person_outcome(result, plan: dict, daily: pd.DataFrame, cpi_step) -> dict:
             own("Withdrawn from super", who): float(drawn.sum()),
             own("Age Pension received", who): float(daily[f"age_pension_{who}"].sum()),
             own("Age Pension first paid", who): str(dates[paid[0]]) if len(paid) else ""})
-    out[own("Outside investments at end", "joint")] = float(joint)
+    household = out["Household retirement date"]
+    out[own("Outside investments at retirement", "joint")] = at_close(date.fromisoformat(household), joint) if household else np.nan
+    out[own("Outside investments at end", "joint")] = float(joint[-1])
     first = min(out[own("Retirement date", who)] for who in PEOPLE)
-    row = np.searchsorted(dates, date.fromisoformat(first), side="right") - 1
-    out["Wealth at first retirement"] = float(daily["total"].iloc[row]) if date.fromisoformat(first) <= dates[-1] else np.nan
+    out["Wealth at first retirement"] = at_close(date.fromisoformat(first), daily["total"].to_numpy())
     return out
 
 

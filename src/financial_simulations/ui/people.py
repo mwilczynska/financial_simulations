@@ -172,6 +172,7 @@ def stages_card(run, d):
 # paths above zero and the median among those (ADR 0040).
 OWN_MEASURES = (("Super at retirement", "Super at retirement", "money"), ("Super at the end", "Super at end", "money"),
                 ("Withdrawn from super", "Withdrawn from super", "money"),
+                ("Outside investments at retirement", "Outside investments at retirement", "money"),
                 ("Outside investments at the end", "Outside investments at end", "money"),
                 ("Pay before tax", "Take-home pay", "money"), ("Personal tax", "Personal tax assessed", "money"),
                 ("Super fund tax", "Super fund tax", "money"),
@@ -180,21 +181,23 @@ OWN_MEASURES = (("Super at retirement", "Super at retirement", "money"), ("Super
 
 
 def own_table(plan, outcomes) -> pd.DataFrame:
+    """Each person's figures side by side, medians across paths, with the joint portfolio's beside them when there is one."""
     names = owner_names(plan)
     ages = {who: outcomes[own("Retirement age", who)] for who in PEOPLE}
     works = {who: holder["employment"]["annual_salary"] > 0 for who, holder in zip(PEOPLE, holders(plan))}
     age = lambda values: (f"{values.median():.1f}" if values.nunique() > 1 else f"{values.iloc[0]:.0f}")
     rows = [{"Measure": "Retires at age" + (" (median)" if has_target(plan) else ""),
              **{names[who]: age(ages[who]) if works[who] else "no pay" for who in PEOPLE}}]
+    joint = {JOINT: ""} if joint_used(plan) else {}
+    rows[0].update(joint)
     for label, column, kind in OWN_MEASURES:
+        if own(column, "you") not in outcomes:
+            continue  # a result saved before this figure was worked out
         show = affected if kind == "affected" else (lambda values: compact(float(values.median())))
-        rows.append({"Measure": label, **{names[who]: show(outcomes[own(column, who)]) for who in PEOPLE}})
-    frame = pd.DataFrame(rows)
-    if joint_used(plan):
-        frame[JOINT] = ""
-        frame.loc[frame["Measure"] == "Outside investments at the end", JOINT] = compact(
-            float(outcomes[own("Outside investments at end", "joint")].median()))
-    return frame
+        rows.append({"Measure": label, **{names[who]: show(outcomes[own(column, who)]) for who in PEOPLE}, **joint})
+        if joint and own(column, "joint") in outcomes:
+            rows[-1][JOINT] = show(outcomes[own(column, "joint")])
+    return pd.DataFrame(rows)
 
 
 def owner_columns(series: pd.DataFrame, view: str = charts.BY_PERSON) -> pd.DataFrame:
@@ -251,7 +254,10 @@ def each_of_you_tab(run, d):
         st.dataframe(table, hide_index=True, width="stretch", height=fit(table), column_config={
             "Measure": st.column_config.TextColumn("Measure", pinned=True, width="medium"),
             **{name: st.column_config.TextColumn(alignment="right") for name in table.columns[1:]}})
-        explain("Totals run from the plan's start to its end. *Pay before tax* is salary after any salary sacrifice. "
+        explain("*At retirement* is the day that person retires, or the plan's first day for someone who already has."
+                + (" Joint investments are shown on the day the second of you retires." if joint_used(plan) else "")
+                + " Shared cash and any offset account are left out. "
+                "Totals run from the plan's start to its end. *Pay before tax* is salary after any salary sacrifice. "
                 "*Personal tax* includes tax on each person's own investments and "
                 "on half of any joint income, the Medicare levy and Division 293. The seniors offset, the Medicare levy "
                 "reduction and the surcharge look at the two of you together, so one person's tax can depend on the other's "
