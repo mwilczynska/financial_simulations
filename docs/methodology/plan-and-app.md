@@ -805,9 +805,12 @@ with the age at that 30 June on its own tooltip row. A tooltip shows each
 figure's name and value on one line
 ([ADR 0057](../decisions/0057-hover-box-rows-and-a-shorter-test-suite.md)),
 and axes are titled "Year ending 30 June". Dashed vertical lines mark
-retirement, when super becomes accessible and when the pension starts on
-time and financial-year charts; `milestones` in `retirement/flows.py`
-positions them.
+retirement, when super becomes accessible, when the pension starts and the
+day of a move into the investment property on time and financial-year
+charts; `milestones` in `retirement/flows.py` positions them. In the
+three-panel chart of the Paths page the labels stand in the markets panel,
+and the move is named in the wealth panel too, where the property and its
+loan change their names that day.
 
 1. **Your portfolios.** A donut for each account labels weights on the
    slices, with a ticker legend. Each also shows its balance, rebalancing
@@ -1147,5 +1150,5 @@ results under ADR 0017. 2026-11-02, future calendar at the history's observation
 requested end as the ledger's accounting end (ADR 0034). 2026-11-13, the Method page as a technical summary
 (ADR 0058). 2026-12-24, schema version 5 with a partner and a joint portfolio (ADR 0070), a couple's results
 (ADR 0072) and workers chosen by the computer's load (ADR 0073). 2026-12-26, import and download as separate
-sections, an app that reads its code once when it starts, and an offset account on the home loan (ADR 0074) or an investment
-property's loan (ADR 0076).
+sections, an app that reads its code once when it starts, an offset account on the home loan (ADR 0074) or an investment
+property's loan (ADR 0076), and a marker for the day of a move into the investment property.

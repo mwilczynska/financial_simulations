@@ -10,7 +10,7 @@ pytest.importorskip("altair")  # the app's packages are an optional install; wit
 pytest.importorskip("streamlit")
 
 
-def story():
+def story(marks=None):
     from financial_simulations.ui import charts
 
     days = pd.bdate_range("2026-07-01", "2030-06-28", name="Date")
@@ -27,7 +27,7 @@ def story():
     additions = charts.additions_frame({charts.ADDED_LABEL: pd.DataFrame({"FY ending": years, "AUD": 2e4}),
                                         charts.OFFSET_LABEL: pd.DataFrame({"FY ending": years, "AUD": [3e4, 1e4, 0.0, -2e4]})})
     state = {"hidden": [], "count": 0}
-    return charts.path_story(growth, kinds, colours, daily, household, additions, None, {"markets": state, "flows": state})
+    return charts.path_story(growth, kinds, colours, daily, household, additions, marks, {"markets": state, "flows": state})
 
 
 def test_story_chart_is_a_valid_specification_drawn_on_canvas():
@@ -38,6 +38,23 @@ def test_story_chart_is_a_valid_specification_drawn_on_canvas():
     assert spec["usermeta"] == {"embedOptions": {"renderer": "canvas"}}
     assert spec["config"]["legend"]["orient"] == "top"
     assert specification(chart, views) == spec
+
+
+def test_a_move_into_the_property_is_named_beside_the_wealth_it_renames():
+    from financial_simulations.retirement.flows import MOVE_IN
+    from financial_simulations.ui.theme import specification
+
+    marks = pd.DataFrame({"Date": pd.to_datetime(["2027-09-15", "2028-02-01"]), "FY ending": [2028, 2028],
+                          "Event": ["Retire at 55", f"Super accessible · {MOVE_IN}"], "Position": [2027.7, 2028.1],
+                          "Offset": [10, 25]})
+    spec = specification(*story(marks), validate=True)
+
+    def names(panel):
+        layers = [layer for layer in panel["layer"] if layer.get("mark", {}).get("type") == "text"]
+        return [row["Event"] for layer in layers for row in spec["datasets"][layer["data"]["name"]]]
+    markets, wealth, flows = (names(panel) for panel in spec["vconcat"])
+    assert markets == marks["Event"].tolist() and wealth == [MOVE_IN] and flows == []
+    assert [sum(layer.get("mark", {}).get("strokeDash") == [4, 3] for layer in panel["layer"]) for panel in spec["vconcat"]] == [1, 1, 1]
 
 
 def test_story_chart_hover_uses_one_strip_per_month_and_sends_the_lines_once():

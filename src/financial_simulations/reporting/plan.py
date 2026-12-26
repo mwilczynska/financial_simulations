@@ -17,7 +17,7 @@ from financial_simulations.reporting.palette import (ADDED_COLOUR, BLUE, FLOW_CO
 from financial_simulations.retirement.couples import PEOPLE, PHASES, life_events, named, own, stage_summary
 from financial_simulations.retirement.flows import (OFFSET_ACCOUNTS, account_flows, fold_taxes, household_flows,
                                                     median_retirement, milestones, path_retirement)
-from financial_simulations.retirement.plan import (has_target, holders, is_couple, people_names, retirement_window)
+from financial_simulations.retirement.plan import (has_target, holders, is_couple, move_in_day, people_names, retirement_window)
 from financial_simulations.retirement.real import real_daily, real_events
 
 
@@ -55,9 +55,9 @@ def _money(value, _):
 
 
 def _event(ax, plan, x, mark):
-    """A life event's label at the top of its line. A couple has more events, often close together, so each of theirs
-    sits a line lower than the one before."""
-    drop = (mark["Offset"] - 10) / 15 * 0.042 if is_couple(plan) else 0.0
+    """A life event's label at the top of its line. With a couple or a move there are more events, often close together, so
+    each label then sits a line lower than the one before."""
+    drop = (mark["Offset"] - 10) / 15 * 0.042 if is_couple(plan) or move_in_day(plan) else 0.0
     ax.text(x, 1 - drop, " " + mark["Event"], fontsize=8, color="#3c474d", va="top", transform=ax.get_xaxis_transform())
 
 

@@ -218,7 +218,8 @@ value less the loan on the first shortfall day, in today's dollars: what a sale 
   - Principal repaid is a transfer, not a flow.
 - **Account flows:** an *Investment loan* account (interest charged, repaid) and an *Investment property* account (value
   growth).
-- **Balance charts:** the property's value above the accounts (green) and its loan below zero (violet), only when present.
+- **Balance charts:** the property's value above the accounts (cyan) and its loan below zero (pink), only when present.
+  From a move-in date they are the *Home you moved into* and *Mortgage owed*. The date is marked on the charts.
 - **Outcomes bands:** *Spendable wealth*, *Investment property* and *Investment loan owed*, only when a path has a
   property.
 - **Path outcomes:**

@@ -1,7 +1,8 @@
 """Chart builders for the browser app. Each returns an Altair chart; ``theme.draw`` styles and shows it.
 
 Shared conventions: time runs on the x axis as dates or as financial years ending 30 June; amounts are today's
-dollars; dashed vertical lines mark retirement, super access and the pension start; drag pans and Shift+scroll zooms.
+dollars; dashed vertical lines mark retirement, super access, the pension start and a move into the investment property;
+drag pans and Shift+scroll zooms.
 """
 
 from datetime import date
@@ -19,6 +20,7 @@ from financial_simulations.reporting.palette import (ACCOUNT_COLOURS, MORTGAGE_C
                                                      INK_SECONDARY, MUTED, NET_COLOUR, OWNER_COLOURS, SPLIT_COLOURS, SURFACE,
                                                      TICKER_COLOURS, TIER_COLOURS, portfolio_palette)
 from financial_simulations.retirement.couples import named, own, owner_names
+from financial_simulations.retirement.flows import MOVE_IN
 from financial_simulations.retirement.outcomes import TIERS
 from financial_simulations.retirement.plan import holders, is_couple, people_names, whose
 from financial_simulations.rules.au.superannuation import age_on
@@ -763,9 +765,13 @@ def path_story(growth, kinds, colours, daily, household, additions, marks, state
     wealth_months = add_age(stamp.assign(Total=balances.sum(axis=1).to_numpy(),
                                          **{f"a{i}": balances[a].to_numpy() for i, a in enumerate(colours)}))
     rules = milestone_layers(marks)[:1]
+    # The events are named in the markets panel. A move is named here as well, because on that day the property and its loan
+    # change their names in the stack.
+    move = None if marks is None or marks.empty else marks.loc[
+        marks["Event"].str.contains(MOVE_IN, regex=False)].assign(Event=MOVE_IN, Offset=10)
     areas = balances_chart(daily, x=x(), zoom=False, view=view, minExtent=wide).add_params(zoom).properties(
         name="story_wealth_0")
-    wealth = alt.layer(areas, *rules, *cursor_layers(
+    wealth = alt.layer(areas, *rules, *milestone_layers(move)[1:], *cursor_layers(
         wealth_months, x, cursor, [*when, *age_tooltip(wealth_months),
                                    alt.Tooltip("Total:Q", title="Total wealth", format="$,.0f"),
                                    *[alt.Tooltip(f"a{i}:Q", title=v[0], format="$,.0f")

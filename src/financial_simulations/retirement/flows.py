@@ -42,6 +42,8 @@ OFFSET_ACCOUNT = "Offset account"
 # What the transfers call each loan's offset account, by the ledger's name for it in the event log: a home loan's, and an
 # investment property loan's, which keeps its name if the property becomes the home (ADR 0076).
 OFFSET_ACCOUNTS = {"offset": OFFSET_ACCOUNT, "property offset": "Property loan's offset account"}
+# The marker for the day an investment property becomes the home, and its loan the home loan (ADR 0055).
+MOVE_IN = "Move into the property"
 TAXES = ("Income tax", "Contributions tax", "Super fund tax", "Division 296 tax")
 TAX = "Tax"
 PROPERTY_FLOWS = ("Rent", "Property costs", "Investment loan interest", "Property value growth")
@@ -245,7 +247,8 @@ def path_retirement(plan, result) -> date | dict | None:
 
 
 def milestones(plan, start, end, retire=None, typical=False):
-    """Retirement, super access and pension start as dated markers, with their financial-year positions.
+    """Retirement, super access, pension start and a move into the investment property as dated markers, with their
+    financial-year positions.
 
     ``retire`` is the retirement date to mark when a wealth target sets it path by path (ADR 0063): one path's own
     date, or with ``typical`` the paths' median. Without it the latest retirement age is marked: the plan's
@@ -254,7 +257,8 @@ def milestones(plan, start, end, retire=None, typical=False):
     salary has no retirement marker.
     """
     from financial_simulations.retirement.couples import PEOPLE, verb
-    from financial_simulations.retirement.plan import holders, is_couple, people_names, retirement_window, whose
+    from financial_simulations.retirement.plan import (holders, is_couple, move_in_day, people_names, retirement_window,
+                                                       whose)
 
     couple = is_couple(plan)
     events = {}
@@ -282,6 +286,8 @@ def milestones(plan, start, end, retire=None, typical=False):
             if couple and len(labels) > 1:  # the name once: "Sam retires at 60, super accessible, pension starts"
                 labels = [", ".join([labels[0], *(text.removeprefix(f"{whose(name)} ") for text in labels[1:])])]
             events.setdefault(day, []).extend(labels)
+    if move_in_day(plan):
+        events.setdefault(move_in_day(plan), []).append(MOVE_IN)
     rows = []
     for i, (day, labels) in enumerate(sorted((d, l) for d, l in events.items() if start < d <= end)):
         fy_end = day.year + (day.month >= 7)

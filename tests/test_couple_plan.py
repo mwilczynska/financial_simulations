@@ -11,7 +11,7 @@ import pytest
 from financial_simulations.data.plan_markets import load_plan_markets
 from financial_simulations.retirement.analysis import mixes
 from financial_simulations.retirement.couples import (first_to_retire, life_events, named, own, stage_summary)
-from financial_simulations.retirement.flows import median_retirement, milestones
+from financial_simulations.retirement.flows import MOVE_IN, median_retirement, milestones
 from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, PlanError, accounts, build_inputs, default_plan,
                                                    holders, is_couple, joint_used, latest_retirement, load_plan_text,
                                                    normalize_plan, people_names, plan_to_json, plan_to_toml, portfolio_plan,
@@ -221,6 +221,22 @@ def test_life_events_and_markers_name_each_person():
     assert milestones(plan, start, end)["Event"].tolist()[-1] == "Sam's super accessible, pension starts"
     assert latest_retirement(plan) == date(2027, 9, 15)
     assert life_events(plan, start, end).query("Person == 'Sam'")["Phase"].tolist()[0] == "Not working, before super"
+
+
+def test_the_day_they_move_into_the_investment_property_is_marked():
+    plan = couple_plan()
+    start, end = date(2026, 7, 1), date(2046, 6, 30)
+    plan["investment_property"].update(value=700000.0, move_in_date="2030-01-15")
+    marks = milestones(plan, start, end)
+    assert marks["Event"].tolist() == ["Alex retires at 55", MOVE_IN, "Alex's super accessible, pension starts",
+                                       "Sam retires at 60, super accessible, pension starts"]
+    assert marks["Date"].iloc[1] == pd.Timestamp("2030-01-15") and marks["Offset"].tolist() == [10, 25, 40, 55]
+    # On the day of another event they share a label; a property that stays let, or none at all, has no such day.
+    plan["investment_property"]["move_in_date"] = "2027-09-15"
+    assert milestones(plan, start, end)["Event"].tolist()[0] == f"Alex retires at 55 · {MOVE_IN}"
+    for changes in ({"move_in_date": None}, {"value": 0.0, "move_in_date": "2030-01-15"}):
+        plan["investment_property"].update(changes)
+        assert not milestones(plan, start, end)["Event"].str.contains(MOVE_IN).any()
 
 
 def test_two_targets_give_each_path_two_retirement_dates(market):

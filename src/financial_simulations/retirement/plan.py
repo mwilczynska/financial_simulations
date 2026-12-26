@@ -1032,6 +1032,12 @@ def earners(plan: dict) -> tuple:
     return paid if len(held) > 1 and paid else held
 
 
+def move_in_day(plan: dict) -> date | None:
+    """The day the household moves into its investment property, which is its home from then on (ADR 0055), or None."""
+    estate = plan.get("investment_property") or {}
+    return as_date(estate["move_in_date"]) if estate.get("value") and estate.get("move_in_date") else None
+
+
 def latest_retirement(plan: dict) -> date:
     """The latest day on which the household can retire: the later of a couple's latest birthdays, among the earners."""
     return max(birthday(holder["person"]["date_of_birth"], retirement_window(holder)[1]) for holder in earners(plan))

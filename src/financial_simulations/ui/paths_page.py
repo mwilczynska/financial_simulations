@@ -13,7 +13,7 @@ from financial_simulations.retirement.flows import OFFSET_ACCOUNTS, account_flow
 from financial_simulations.retirement.outcomes import TIERS, ending_percentiles
 from financial_simulations.retirement.path_markets import COMBINED_PORTFOLIO, PORTFOLIO, group_markets, path_markets, real_growth
 from financial_simulations.retirement.paths import OFFSET, largest_fall
-from financial_simulations.retirement.plan import called_whose, has_offset, offset_loans, people_names, slug
+from financial_simulations.retirement.plan import called_whose, has_offset, move_in_day, offset_loans, people_names, slug
 from financial_simulations.retirement.real import real_daily, real_events, year_deflator
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
@@ -257,7 +257,7 @@ def group_story(run, d, members, label):
                 "**Wealth (middle).** The median month-end balance of each account across the group's paths; outside "
                 "investments include cash. Each account's median is taken on its own, so the stacked total need not "
                 "equal any one path's wealth. Medians are used because one extreme path can pull an average a long "
-                "way, especially in the open-ended best and worst groups.\n\n"
+                "way, especially in the open-ended best and worst groups." + move_note(run.plan) + "\n\n"
                 "**Money in and out (bottom).** Each bar is the **average** of that flow across the group's paths in "
                 "that financial year, unlike the medians above: averages add up, so the bars sum to the average net "
                 "change in wealth (black line). Tax adds income, contributions, fund and Division 296 tax."
@@ -338,6 +338,14 @@ def path_flow_frames(run, result, daily):
             cache.clear()
         cache[(id(run), id(result))] = (result, flow_frames(run, result, daily))  # the result is held so its id stays its own
     return cache[(id(run), id(result))][1]
+
+
+def move_note(plan):
+    """What a move into the investment property changes in the wealth chart, for a plan with one."""
+    day = move_in_day(plan)
+    return "" if day is None else (
+        f" You move into your investment property on {day:%d %B %Y}. From then on its value is shown as *Home you moved into* and "
+        "its loan as *Mortgage owed*: the same home and the same loan.")
 
 
 def offset_note(plan):
@@ -437,7 +445,7 @@ def path_story(run, d, path, result, daily):
                 + (" *By person* stacks the same money by whose it is: each of your investments and super together, joint "
                    "investments and the shared cash. *By person and account* shows every one of those apart: darker shades are "
                    f"{called_whose(people_names(run.plan)[0])}, lighter ones {called_whose(people_names(run.plan)[1])}."
-                   if d.couple else "") + "\n\n"
+                   if d.couple else "") + move_note(run.plan) + "\n\n"
                 "**Money in and out (bottom).** One bar per financial year (1 July to 30 June). Above zero: take-home "
                 "salary, super contributions, the Age Pension and investment returns in good years. Below zero: "
                 "spending, tax (income tax, the 15% contributions tax, super fund tax and Division 296 tax together), "
