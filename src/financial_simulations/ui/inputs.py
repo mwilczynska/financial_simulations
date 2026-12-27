@@ -553,8 +553,8 @@ def property_inputs(plan):
         moving = st.checkbox("We'll move into it" if is_couple(plan) else "I'll move into it", estate["move_in_date"] is not None, key=key("property_move"),
                              help="From that day it is your home: the rent from tenants and any rent you pay stop, its "
                                   "loan becomes a home loan (no tax deduction), its running costs become the home "
-                                  "rate, and the Age Pension treats it as your exempt home. It then leaves total wealth, "
-                                  "like any home.")
+                                  "rate, and the Age Pension treats it as your exempt home. Its value and its loan stay in "
+                                  "total wealth.")
         if moving:
             start = date.fromisoformat(plan["plan"]["start_date"])
             current = (date.fromisoformat(estate["move_in_date"]) if estate["move_in_date"]

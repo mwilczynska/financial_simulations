@@ -149,7 +149,7 @@ def write_retirement_plots(output: Path, plan, retirement_paths, retirement_band
         if wide:
             ax.set_yscale("symlog", linthresh=1000)
             upper = float(retirement_bands["P95"].max())
-            ax.set_yticks([0, *[10 ** power for power in range(3, 10) if 10 ** power <= upper]])
+            ax.set_yticks([0, *[step * 10 ** power for power in range(3, 10) for step in (1, 3) if step * 10 ** power <= upper]])
         ax.set_ylabel("Total wealth, today's dollars" + (" (log-like scale)" if wide else ""))
         ax.yaxis.set_major_formatter(FuncFormatter(_money))
         ax.set_ylim(bottom=0)

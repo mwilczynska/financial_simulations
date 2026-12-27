@@ -180,14 +180,18 @@ OWN_MEASURES = (("Super at retirement", "Super at retirement", "money"), ("Super
                 ("Age Pension: paths · median", "Age Pension received", "affected"))
 
 
+def age_text(age) -> str:
+    """An age at retirement: whole years on a birthday, else to a tenth of a year."""
+    return f"{age:.1f}".removesuffix(".0")
+
+
 def own_table(plan, outcomes) -> pd.DataFrame:
     """Each person's figures side by side, medians across paths, with the joint portfolio's beside them when there is one."""
     names = owner_names(plan)
     ages = {who: outcomes[own("Retirement age", who)] for who in PEOPLE}
     works = {who: holder["employment"]["annual_salary"] > 0 for who, holder in zip(PEOPLE, holders(plan))}
-    age = lambda values: (f"{values.median():.1f}" if values.nunique() > 1 else f"{values.iloc[0]:.0f}")
     rows = [{"Measure": "Retires at age" + (" (median)" if has_target(plan) else ""),
-             **{names[who]: age(ages[who]) if works[who] else "no pay" for who in PEOPLE}}]
+             **{names[who]: age_text(ages[who].median()) if works[who] else "no pay" for who in PEOPLE}}]
     joint = {JOINT: ""} if joint_used(plan) else {}
     rows[0].update(joint)
     for label, column, kind in OWN_MEASURES:
@@ -198,6 +202,57 @@ def own_table(plan, outcomes) -> pd.DataFrame:
         if joint and own(column, "joint") in outcomes:
             rows[-1][JOINT] = show(outcomes[own(column, "joint")])
     return pd.DataFrame(rows)
+
+
+def own_boxes(plan, outcomes, who, end, single) -> list:
+    """One person's own figures over the paths in ``outcomes``, as ``(label, value, help)`` for two rows of four boxes: medians,
+    or one path's figures when ``single``. ``end`` is the simulation's last day.
+
+    Spending, shortfalls, cash, joint investments, loans and property are the household's, so none of them is here.
+    """
+    place = PEOPLE.index(who)
+    name, middle = people_names(plan)[place], "" if single else " (median)"
+    ages, days = outcomes[own("Retirement age", who)], outcomes[own("Retirement date", who)]
+    day = f"{date.fromisoformat(days.iloc[0]):%d %B %Y}" if days.nunique() == 1 else None  # None: a wealth target sets it
+    stops = f"the day {called(name)} {'retire' if name == 'You' else 'retires'}" + (f", {day}" if day else "")
+
+    def money(label, measure, text):
+        if own(measure, who) not in outcomes:
+            return label + middle, "–", "This result was saved before this figure was worked out. Run the plan again to see it."
+        return label + middle, compact(float(outcomes[own(measure, who)].median())), text
+
+    if holders(plan)[place]["employment"]["annual_salary"] <= 0:
+        retires = ("Retires at age", "No pay", f"{name} {'have' if name == 'You' else 'has'} no salary in this plan. *At retirement* "
+                   f"is {day} here: from the retirement age entered, or the plan's first day if that has passed.")
+    elif day:
+        retires = ("Retires at age", age_text(ages.iloc[0]), f"On {day}.")
+    else:
+        retires = ("Retires at age (median)", age_text(ages.median()), "With a wealth target each path has its own date: on these "
+                   f"paths from age {age_text(ages.min())} to {age_text(ages.max())}.")
+    pension = outcomes[own("Age Pension received", who)]
+    if single:
+        first = outcomes[own("Age Pension first paid", who)].iloc[0]
+        age_pension = ("Age Pension received", compact(float(pension.iloc[0])), f"First paid {date.fromisoformat(first):%d %B %Y}."
+                       if first else f"This path never paid {called(name)} the Age Pension.")
+    else:
+        age_pension = ("Age Pension: paths · median", affected(pension), f"Share of the group's paths that paid {called(name)} any "
+                       "Age Pension, then the median total among them.")
+    taxes = outcomes[[own(tax, who) for tax in ("Personal tax assessed", "Super fund tax", "Division 296 tax")]].sum(axis=1)
+    return [
+        retires,
+        money("Super at retirement", "Super at retirement", f"{whose(name)} super on {stops}."),
+        money("Outside investments at retirement", "Outside investments at retirement",
+              f"{whose(name)} own investments outside super on {stops}."),
+        money("Withdrawn from super", "Withdrawn from super",
+              f"Pension payments and lump sums from {called_whose(name)} super over the whole plan."),
+        age_pension,
+        money("Super at the end", "Super at end", f"{whose(name)} super on {end:%d %B %Y}."),
+        money("Outside investments at the end", "Outside investments at end",
+              f"{whose(name)} own investments outside super on {end:%d %B %Y}."),
+        ("Tax (personal, fund, Division 296)", compact(float(taxes.median())),
+         f"Tax assessed on {called(name)}, with the Medicare levy and the tax on half of any joint income, plus the tax inside "
+         f"{called_whose(name)} super fund and Division 296 tax, over the whole plan"
+         + ("." if single else "; the median of those path totals."))]
 
 
 def owner_columns(series: pd.DataFrame, view: str = charts.BY_PERSON) -> pd.DataFrame:

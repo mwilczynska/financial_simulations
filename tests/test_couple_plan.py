@@ -302,6 +302,46 @@ def test_every_way_of_stacking_a_couples_wealth_adds_up_to_the_same(couple_run):
                                    series["Outside super"] + series["Super and pension"], rtol=1e-9)
 
 
+def test_one_persons_boxes_are_their_own_figures(couple_run):
+    """The Paths page's boxes for one of the two: a path's own figures, or medians across a group."""
+    pytest.importorskip("streamlit")
+    from financial_simulations.ui.people import own_boxes
+    from financial_simulations.ui.state import compact
+
+    plan, paths, end = couple_run.plan, couple_run.retirement_paths, date(2044, 6, 30)
+    shown = lambda *arguments, **changes: {label: (value, text) for label, value, text in own_boxes(
+        changes.get("plan", plan), changes.get("paths", paths), *arguments)}
+    one = paths.loc[paths["Path"] == 1]
+    taxes = ("Personal tax assessed", "Super fund tax", "Division 296 tax")
+    tax = "Tax (personal, fund, Division 296)"
+    for who, age, day in (("you", "55", "15 September 2027"), ("partner", "60", "20 April 2035")):
+        path, group = shown(who, end, True, paths=one), shown(who, end, False)
+        assert len(path) == len(group) == 8 and path["Retires at age"] == group["Retires at age"] == (age, f"On {day}.")
+        for label, measure in (("Super at retirement", "Super at retirement"), ("Super at the end", "Super at end"),
+                               ("Outside investments at retirement", "Outside investments at retirement"),
+                               ("Outside investments at the end", "Outside investments at end"),
+                               ("Withdrawn from super", "Withdrawn from super")):
+            assert path[label][0] == compact(one[own(measure, who)].iloc[0])
+            assert group[f"{label} (median)"][0] == compact(paths[own(measure, who)].median())
+        assert path["Age Pension received"][0] == compact(one[own("Age Pension received", who)].iloc[0])
+        assert path[tax][0] == compact(sum(one[own(each, who)].iloc[0] for each in taxes))
+    # A path's two people pay the couple's tax between them.
+    assert sum(one[own(each, who)].iloc[0] for each in taxes for who in ("you", "partner")) == pytest.approx(
+        one[["Personal tax assessed", "Fund tax", "Division 296 tax"]].iloc[0].sum(), rel=1e-9)
+    # With a wealth target the paths have different ages; without a salary there is none to retire from.
+    ages = paths.assign(**{own("Retirement age", "you"): [55.0, 57.26, 60.0],
+                           own("Retirement date", "you"): ["2027-09-15", "2029-12-20", "2032-09-15"]})
+    value, text = shown("you", end, False, paths=ages)["Retires at age (median)"]
+    assert value == "57.3" and "from age 55 to 60" in text
+    unpaid = normalize_plan({**plan, "partner": {**plan["partner"], "employment": {**plan["partner"]["employment"],
+                                                                                   "annual_salary": 0.0}}})
+    assert shown("partner", end, True, plan=unpaid, paths=one)["Retires at age"][0] == "No pay"
+    # A result saved before a figure was worked out says so instead of failing.
+    before = one.drop(columns=own("Outside investments at retirement", "you"))
+    value, text = shown("you", end, True, paths=before)["Outside investments at retirement"]
+    assert value == "–" and "Run the plan again" in text
+
+
 # ------------------------------------------------------------------ the app
 
 
@@ -400,8 +440,13 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     app.session_state["page"] = "Paths"
     app.run()
     first = app.get("vega_lite_chart")[0].proto.spec
+    # The boxes are the couple's until one of the two is picked, and the choice holds when the group or path changes.
+    boxes = lambda: {metric.label: metric.value for metric in app.metric}
+    assert "Average spending per retired year" in boxes() and "Retires at age" not in boxes()
+    app.session_state["boxes_owner__0"] = "partner"
     app.session_state["wealth_view__0"] = "By person"
     app.run()
+    assert boxes()["Retires at age"] == "60" and "Average spending per retired year" not in boxes()
     shown = app.get("vega_lite_chart")[0].proto.spec
     assert not app.exception and "Shared cash" in shown and "Shared cash" not in first
     assert "Offset account" in shown and "Offset account" in first and "Added to offset account, net" in first
@@ -411,7 +456,8 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     assert not app.exception and "Alex's super" in every and "Joint investments" in every and "Alex's super" not in shown
     picker = app.selectbox(key="ledger_path__0")
     picker.set_value(picker.options[1]).run()
-    assert not app.exception
+    assert not app.exception and boxes()["Retires at age"] == "60" and "Super at retirement" in boxes()
+    app.session_state["boxes_owner__0"] = "couple"
     for tab, widget in (("Transfers between accounts", "moves_owner__0"), ("Year by year", "yearly_person__0"), ("Event log", None)):
         app.session_state["path_tabs__0"] = tab
         app.run()

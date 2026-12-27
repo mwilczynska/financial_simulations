@@ -13,11 +13,13 @@ from financial_simulations.retirement.flows import OFFSET_ACCOUNTS, account_flow
 from financial_simulations.retirement.outcomes import TIERS, ending_percentiles
 from financial_simulations.retirement.path_markets import COMBINED_PORTFOLIO, PORTFOLIO, group_markets, path_markets, real_growth
 from financial_simulations.retirement.paths import OFFSET, largest_fall
-from financial_simulations.retirement.plan import called_whose, has_offset, move_in_day, offset_loans, people_names, slug
+from financial_simulations.retirement.plan import (called_whose, has_offset, move_in_day, offset_loans, people_names, slug,
+                                                   whose)
 from financial_simulations.retirement.real import real_daily, real_events, year_deflator
 from financial_simulations.retirement.run_plan import ledger_for_path
 from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts
+from financial_simulations.ui.people import own_boxes
 from financial_simulations.ui.results import derived, header, kept_tabs, path_marks
 from financial_simulations.ui.state import (affected, compact, fit, key, money_column, ordinal, percent_column, plural,
                                             result_key, share, sticky, sticky_choice)
@@ -72,20 +74,37 @@ def page(run):
         path_view(run, d, choices[picked], ranks)
 
 
-def group_view(run, d, members, label):
-    """A group of paths summarised by medians (tiles, balances, table) and by averages for the stacked flows, which
-    must add up (ADR 0040)."""
-    group = d.outcomes.loc[d.outcomes["Path"].isin(members)]
-    st.subheader(f"{label} ({plural(len(members), 'path')})")
-    if len(members) < 5:
-        st.caption(f"Only {plural(len(members), 'path')} in this group, so its figures rest on very few market sequences. "
-                   "Raise *Daily retirement-ledger paths* (Plan, Assumptions) for a steadier picture.")
+@st.fragment
+def boxes(run, d, outcomes, household, single=False):
+    """The figures at the top of a view. ``household`` draws everyone's together; a couple can pick one person's own instead,
+    worked out from the paths in ``outcomes`` (``people.own_boxes``)."""
+    if not d.couple:
+        household()
+        return
+    names = {"couple": "Couple", **dict(zip(PEOPLE, people_names(run.plan)))}
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown("**Figures for**", width="content")
+        who = st.segmented_control("Figures for", list(names), format_func=names.get, required=True,
+                                   label_visibility="collapsed", key=sticky_choice("boxes_owner", list(names)))
+    if who == "couple":
+        household()
+        return
+    figures = own_boxes(run.plan, outcomes, who, d.end, single)
+    for row in (figures[:4], figures[4:]):
+        for box, (label, value, text) in zip(st.columns(4), row):
+            box.metric(label, value, help=text)
+    st.caption(f"{whose(names[who])} own super, investments, Age Pension and tax. Spending, shortfalls, shared cash, joint "
+               "investments, loans and property belong to the two of you together: pick *Couple* to see those.")
+
+
+def group_boxes(d, group):
+    """The household's figures across a group of paths."""
     a, b, c, e = st.columns(4)
     spendable = "Spendable wealth at retirement" if "Spendable wealth at retirement" in group else "Wealth at retirement"
     a.metric("Spendable wealth at retirement (median)", compact(float(group[spendable].median())),
              help=f"Cash, investments and super on {retirement_words(d)}, less any home loan; it excludes an investment "
                   f"property's equity. Median total wealth: {compact(float(group['Wealth at retirement'].median()))}.")
-    # The same eight tiles in the same places as a single path's (``path_view``), as medians across the group, then
+    # The same eight tiles in the same places as a single path's (``path_boxes``), as medians across the group, then
     # the three shares that only a group has.
     median = lambda column: float(group[column].median()) if column in group else np.nan
     if d.couple:
@@ -117,6 +136,17 @@ def group_view(run, d, members, label):
              help="Share of the group's paths with at least one year paid the full rate.")
     c.metric("Withdrawal rate (median)", share(float(group["Median withdrawal rate"].median())),
              help="The median, across the group, of each path's median withdrawal rate over its retired years.")
+
+
+def group_view(run, d, members, label):
+    """A group of paths summarised by medians (tiles, balances, table) and by averages for the stacked flows, which
+    must add up (ADR 0040)."""
+    group = d.outcomes.loc[d.outcomes["Path"].isin(members)]
+    st.subheader(f"{label} ({plural(len(members), 'path')})")
+    if len(members) < 5:
+        st.caption(f"Only {plural(len(members), 'path')} in this group, so its figures rest on very few market sequences. "
+                   "Raise *Daily retirement-ledger paths* (Plan, Assumptions) for a steadier picture.")
+    boxes(run, d, group, lambda: group_boxes(d, group))
     tabs = kept_tabs(result_key(run, "group_tabs"), ["Markets, wealth and money", "Year by year"])
     if tabs[0].open:
         with tabs[0]:
@@ -555,14 +585,9 @@ def yearly_table(run, d, result, start):
                    f"{(outstanding['unassessed_year'] or {}).get('financial_year')}.")
 
 
-def path_view(run, d, path, ranks):
-    with st.spinner(f"Running the daily ledger for path {path}..."):
-        result = selected_ledger(run, path)
-    cpi = run.plan["assumptions"]["cpi_annual"]
-    daily = real_daily(result.daily, cpi)
+def path_boxes(d, result, daily, outcome, rank, cpi):
+    """The household's figures on one path."""
     start = daily.index[0]
-    outcome = d.outcomes.set_index("Path").loc[path]
-    st.subheader(f"Path {path} · {outcome['Outcome'].lower()}")
     a, b, c, e = st.columns(4)
     a.metric("Spendable wealth at retirement", compact(outcome.get("Spendable wealth at retirement",
                                                                    outcome["Wealth at retirement"])),
@@ -576,7 +601,7 @@ def path_view(run, d, path, ranks):
                  help="Total wealth on the first day super can be withdrawn (preservation age and retirement), when that "
                       "is after the start.")
     c.metric(f"Wealth at {daily.index[-1].date():%B %Y}", compact(daily["total"].iloc[-1]),
-             help=f"The {ordinal(ranks[path])} percentile of ending wealth among calculated paths.")
+             help=f"The {ordinal(rank)} percentile of ending wealth among calculated paths.")
     e.metric("Average spending per retired year", compact(outcome["Average retired-year spending"]),
              help="Spending paid, averaged over this path's full retired financial years. Its lowest retired year paid "
                   f"{compact(outcome['Lowest retired-year spending'])}.")
@@ -596,6 +621,18 @@ def path_view(run, d, path, ranks):
              help="Deepest fall of wealth below its previous high on this path, measured before subtracting any loans "
                   "so that a home loan cannot distort it. Unlike a portfolio drawdown it includes spending, so it keeps "
                   "falling in retirement even in flat markets.")
+
+
+def path_view(run, d, path, ranks):
+    with st.spinner(f"Running the daily ledger for path {path}..."):
+        result = selected_ledger(run, path)
+    cpi = run.plan["assumptions"]["cpi_annual"]
+    daily = real_daily(result.daily, cpi)
+    start = daily.index[0]
+    outcome = d.outcomes.set_index("Path").loc[path]
+    st.subheader(f"Path {path} · {outcome['Outcome'].lower()}")
+    boxes(run, d, d.outcomes.loc[d.outcomes["Path"] == path],
+          lambda: path_boxes(d, result, daily, outcome, ranks[path], cpi), single=True)
     tabs = kept_tabs(result_key(run, "path_tabs"), ["Markets, wealth and money", "Transfers between accounts",
                                                     "Year by year", "Event log"])
     if tabs[0].open:

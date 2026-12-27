@@ -5,7 +5,8 @@ Date: 2026-12-24.
 Status: accepted; implemented and tested. The user chose the layout on 24 December 2026 (below). Results come from the
 ledger of [ADR 0070](0070-a-couple-in-one-ledger.md); the colours extend
 [ADR 0047](0047-app-layout-and-one-visual-system.md). [ADR 0075](0075-every-split-of-a-couples-wealth.md) adds a view of every
-person's every account to the two below.
+person's every account to the two below. On 27 December 2026 the user asked to choose whose figures the boxes on the Paths page
+show; they are now the couple's or either person's.
 
 ## Context
 
@@ -61,6 +62,9 @@ median balances by owner.
 **Accounts or people, one at a time.** On the Paths page the wealth panel switches between *By account* (the household's cash,
 outside investments, super and pensions, as for one person) and *By person* (shared cash, each person's money and joint
 investments). Four bands each.
+
+**The boxes on the Paths page** (added 27 December 2026) are the couple's, or with *Figures for* either person's: when they
+retire, their super and outside investments then and at the end, withdrawals from super, Age Pension and tax.
 
 **Everything else is the household's**, with the words changed where one age or date was meant:
 

@@ -83,11 +83,11 @@ def fy_scale(frame, field="FY ending", pad=0.6):
 
 
 def money_axis(**options):
-    """Dollar ticks, compact from $10,000 up ($250k, $1.5m)."""
-    return alt.Axis(labelExpr="datum.value === 0 ? '$0' : abs(datum.value) >= 1e6 ? (datum.value < 0 ? '-$' : '$') + "
-                              "format(abs(datum.value) / 1e6, '~f') + 'm' : abs(datum.value) >= 1e4 ? "
-                              "(datum.value < 0 ? '-$' : '$') + format(abs(datum.value) / 1e3, '~f') + 'k' : "
-                              "(datum.value < 0 ? '-$' : '$') + format(abs(datum.value), ',.0f')", **options)
+    """Dollar ticks, compact from $10,000 up ($250k, $1.5m), with cents on a tick between whole dollars ($0.20)."""
+    size = "abs(datum.value)"
+    return alt.Axis(labelExpr=f"(datum.value < 0 ? '-$' : '$') + ({size} >= 1e6 ? format({size} / 1e6, ',~f') + 'm' : "
+                              f"{size} >= 1e4 ? format({size} / 1e3, '~f') + 'k' : "
+                              f"format({size}, abs({size} - round({size})) > 1e-6 ? ',.2f' : ',.0f'))", **options)
 
 
 def log_axis(low, high, **options):
@@ -99,12 +99,14 @@ def log_axis(low, high, **options):
 
 
 def symlog_axis(upper):
-    """A dollar axis for a symlog scale: $0 and powers of ten, labelled $1k, $10k, ... $1m."""
-    first_power = 4 if upper >= 1e6 else 3
-    ticks = [0, *[10 ** power for power in range(first_power, 13) if 10 ** power <= upper]]
-    labels = ("datum.value === 0 ? '$0' : datum.value >= 1000000 ? "
-              "'$' + datum.value / 1000000 + 'm' : '$' + datum.value / 1000 + 'k'")
-    return alt.Axis(values=ticks, labelExpr=labels, labelOverlap=False)
+    """A dollar axis for a symlog scale: $0, then 1 and 3 times each power of ten ($10k, $30k, $100k, ... $1m). Up to
+    $10,000 the scale is close enough to linear for evenly spaced ticks."""
+    if upper <= 1e4:
+        return money_axis()
+    powers = range(4 if upper >= 1e6 else 3, 13)
+    ticks = [0, *[step * 10 ** power for power in powers for step in (1, 3) if step * 10 ** power <= upper]]
+    # Vega thins out more ticks than its own count for the chart's height, so the count is given too.
+    return money_axis(values=ticks, tickCount=len(ticks), labelOverlap=False)
 
 
 AGES = ("Age", "Age 2")  # one column for each person
@@ -198,7 +200,7 @@ def band_chart(frame, title, *, log=False, symlog=False, color=BLUE, percent=Fal
         scale, axis = alt.Scale(type="log", domain=[low, high], nice=False), log_axis(low, high)
     else:
         scale, axis = alt.Scale(zero=True), alt.Axis(format=".0%") if percent else money_axis()
-    number = ".1%" if percent else "$,.0f"
+    number = ".1%" if percent else "$,.2f" if float(frame["P95"].max()) < 10 else "$,.0f"
     y = alt.Y("P05:Q", title=title, scale=scale, axis=axis)
     frame = add_age(frame, "Date" if x == "Date:T" else x.split(":")[0])
     when = (alt.Tooltip("Date:T", format="%b %Y") if x == "Date:T" else

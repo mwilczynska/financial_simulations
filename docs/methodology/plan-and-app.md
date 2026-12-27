@@ -812,6 +812,12 @@ three-panel chart of the Paths page the labels stand in the markets panel,
 and the move is named in the wealth panel too, where the property and its
 loan change their names that day.
 
+Dollar axes are compact from $10,000 ($250k, $1.5m) and show the cents of a
+tick between whole dollars, so no two ticks of an axis read the same. A log
+scale of wealth is labelled at $0 and at 1 and 3 times each power of ten
+($10k, $30k, $100k and so on, in the PNG plots too). Up to $10,000 that scale
+is close to linear, and its ticks are evenly spaced.
+
 1. **Your portfolios.** A donut for each account labels weights on the
    slices, with a ticker legend. Each also shows its balance, rebalancing
    policy, and historical CAGR, volatility and maximum drawdown, plus the
@@ -968,6 +974,8 @@ loan change their names that day.
      each path's ending-wealth percentile, `(rank + 0.5) / n x 100`.
 5. **One path in full, or a group.** The picker opens on all calculated
    paths, summarised as a group; the median-ending path is the next choice.
+   For a couple, *Figures for* above the boxes chooses the two together or
+   either person ([couples](couples.md#results)).
    - **Groups.** The picker offers groups of paths: all calculated
      paths, then the worst 1%, 5% and 10%, the middle 10% (45th to 55th
      percentile), the best 10% and the best 1%. The ranked groups are
@@ -1151,4 +1159,5 @@ requested end as the ledger's accounting end (ADR 0034). 2026-11-13, the Method 
 (ADR 0058). 2026-12-24, schema version 5 with a partner and a joint portfolio (ADR 0070), a couple's results
 (ADR 0072) and workers chosen by the computer's load (ADR 0073). 2026-12-26, import and download as separate
 sections, an app that reads its code once when it starts, an offset account on the home loan (ADR 0074) or an investment
-property's loan (ADR 0076), and a marker for the day of a move into the investment property.
+property's loan (ADR 0076), and a marker for the day of a move into the investment property. 2026-12-27, each person's figures
+in the Paths page's boxes, and dollar axes whose labels tell every tick apart.

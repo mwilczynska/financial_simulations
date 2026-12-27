@@ -218,6 +218,13 @@ and is in none.)
 the sum of its parts. Super and outside investments *at retirement* are the balances at the close of the day that person retires,
 or of the first day for someone who already has. A joint portfolio's is from the day the household retires.
 
+**The boxes on the Paths page** show the couple or, with *Figures for*, one of the two. A person's eight are among the measures
+of the *Each of you* table, for the path or group on screen: the age they retire at, super and outside investments at
+retirement and at the end, withdrawals from super, Age Pension, and one figure for their personal, super fund and Division 296
+tax. Across a group each is a median, except that Age Pension is the share of paths paid any and the median among those.
+Spending, shortfalls, shared cash, joint investments, loans and property have no single owner in the ledger, so they are shown
+for the couple only.
+
 **Wealth can be stacked three ways** ([ADR 0075](../decisions/0075-every-split-of-a-couples-wealth.md)): by account (cash, an
 offset account, outside investments, super, pension), by person (shared cash, everything of each person's, joint investments), or
 by both, with each person's investments, super and pension apart. On one path the three have the same total. Across paths each
@@ -284,3 +291,4 @@ person's portfolio on it. Files name people by place, so results do not depend o
 - 2026-12-24: first version, with the implementation.
 - 2026-12-26: the home loan's offset account in the order of paying (ADR 0074); wealth by person and account (ADR 0075); an
   offset account on an investment property's loan (ADR 0076); outside investments at retirement among each person's figures.
+- 2026-12-27: each person's figures in the boxes on the Paths page.
