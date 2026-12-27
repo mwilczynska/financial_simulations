@@ -138,9 +138,17 @@ def plural(count, noun):
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
+def listed(parts) -> str:
+    """Words in a list: "a, b and c"."""
+    return " and ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 1 else "".join(parts)
+
+
 def fit(frame, most=None):
-    """A table height that shows every row without an inner scroll bar (up to ``most`` rows)."""
-    return 38 + 35 * (len(frame) if most is None else min(len(frame), most))
+    """A table height that shows every row without an inner scroll bar (up to ``most`` rows).
+
+    Always a plain ``int``: Streamlit refuses a NumPy number, which ``most`` is when it was counted from a column.
+    """
+    return int(38 + 35 * (len(frame) if most is None else min(len(frame), most)))
 
 
 def money_column(label, help=None):

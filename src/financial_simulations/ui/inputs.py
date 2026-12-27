@@ -22,7 +22,7 @@ from financial_simulations.retirement.plan import (COUPLE_MINIMUM_INVESTMENT, MA
 from financial_simulations.rules.au.parameters import load_ruleset
 from financial_simulations.rules.au.tax import IncomeYear, assess, assess_couple
 from financial_simulations.ui import people
-from financial_simulations.ui.state import cached_market, calculation_cores, key
+from financial_simulations.ui.state import cached_market, calculation_cores, key, listed
 from financial_simulations.ui.theme import card, explain, notice
 
 
@@ -341,11 +341,6 @@ def home_inputs(plan):
 
 # What the page calls the two loans, by the plan's section.
 LOAN_NAMES = {"mortgage": "home loan", "investment_property": "investment loan"}
-
-
-def listed(parts) -> str:
-    """Words in a list: "a, b and c"."""
-    return " and ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 1 else "".join(parts)
 
 
 def to_loans(plan, leaving_out=()) -> int:

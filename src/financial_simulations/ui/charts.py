@@ -866,10 +866,11 @@ def overlay_histogram(frame, field, title, *, series, log=False, percent=True, h
     ticks = [np.log10(v) for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6)]
     axis = (alt.Axis(labelExpr="'$' + format(pow(10, datum.value), ',.0f')", title=title, values=ticks) if log
             else alt.Axis(format=".0%" if percent else ",.2f", title=title))
+    rows = {"columns": 3} if sum(map(len, series)) > 70 else {}  # more letters than one row of the half-width chart holds
     bars, visible = toggle(alt.Chart(part).mark_bar(opacity=0.45, binSpacing=0).encode(
         x=alt.X(f"{value}:Q", bin=alt.Bin(maxbins=40), axis=axis),
         y=alt.Y("count():Q", stack=None, title="Paths"),
-        color=alt.Color("Portfolio:N", scale=scale, legend=alt.Legend(symbolType="square")),
+        color=alt.Color("Portfolio:N", scale=scale, legend=alt.Legend(symbolType="square", **rows)),
         tooltip=["Portfolio:N", alt.Tooltip("count():Q", title="Paths in this bar"),
                  *([] if log else [alt.Tooltip(f"{value}:Q", bin=alt.Bin(maxbins=40), title="Range",
                                                format=".1%" if percent else ",.2f")])]), "Portfolio", list(series), "portfolios")

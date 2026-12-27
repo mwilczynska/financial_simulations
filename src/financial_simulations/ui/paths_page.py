@@ -21,8 +21,8 @@ from financial_simulations.rules.au.superannuation import age_on
 from financial_simulations.ui import charts
 from financial_simulations.ui.people import own_boxes
 from financial_simulations.ui.results import derived, header, kept_tabs, path_marks
-from financial_simulations.ui.state import (affected, compact, fit, key, money_column, ordinal, percent_column, plural,
-                                            result_key, share, sticky, sticky_choice)
+from financial_simulations.ui.state import (affected, compact, fit, key, listed, money_column, ordinal, percent_column,
+                                            plural, result_key, share, sticky, sticky_choice)
 from financial_simulations.ui.theme import SHORT, card, chart_title, draw_once, draw_specification, drawable, explain
 
 
@@ -331,7 +331,7 @@ def combined_note(run, stats):
     shares = run.portfolios.combined_shares
     if COMBINED_PORTFOLIO not in set(stats["Series"]) or not shares:
         return ""
-    split = " and ".join(f"{share:.1%} {title.lower()}" for title, share in shares.items())
+    split = listed([f"{share:.1%} {title[0].lower()}{title[1:]}" for title, share in shares.items()])  # names as entered
     return (f"**Combined portfolio.** Your outside and super portfolios held side by side: $1 split {split} on the "
             "first day, the plan's opening invested balances, with each part then growing as its own portfolio and "
             "no money moved between them. It is what your investments as a whole earned before any contributions, "
@@ -424,7 +424,8 @@ def market_table(stats, heading="On this path"):
         table[column] = table[column].map(lambda w: "" if pd.isna(w) else f"{w:.0%}")
     # Eight rows before it scrolls, or room for every portfolio when a couple holds several.
     st.dataframe(table, width="stretch", hide_index=True, height=fit(table, max(8, 5 + (stats["Kind"] == PORTFOLIO).sum())),
-                 column_config={"Series": st.column_config.TextColumn(heading, pinned=True),
+                 column_config={"Series": st.column_config.TextColumn(  # wide enough for "Outside super · Alex and Sam"
+                                    heading, pinned=True, width=24 + 7 * max(map(len, [heading, *table["Series"]]))),
                                 "CAGR": st.column_config.NumberColumn(
                                     "Growth per year (CAGR)", format="%.1f%%",
                                     help="Compound annual growth of $1 over the whole path, before inflation."),

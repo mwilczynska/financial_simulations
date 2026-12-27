@@ -345,6 +345,18 @@ def test_one_persons_boxes_are_their_own_figures(couple_run):
 # ------------------------------------------------------------------ the app
 
 
+def test_a_tables_height_is_a_plain_number():
+    """Streamlit refuses a NumPy number as a height, which is what a limit counted from a column is."""
+    pytest.importorskip("streamlit")
+    from financial_simulations.ui.state import fit
+
+    table = pd.DataFrame({"Kind": ["Portfolio"] * 4 + ["Ticker"] * 6})
+    counted = 5 + (table["Kind"] == "Portfolio").sum()
+    assert type(counted) is not int
+    for most, rows in ((None, 10), (9, 9), (counted, 9), (np.int64(30), 10)):
+        assert type(fit(table, most)) is int and fit(table, most) == 38 + 35 * rows
+
+
 @pytest.mark.skipif("sandbox." in tempfile.gettempdir().lower(),
                     reason="Streamlit AppTest stalls in this managed Windows sandbox; the local browser is used for UI validation")
 def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
@@ -382,6 +394,7 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     assert app.number_input(key="p_superw_GLSTOCK__0").value == 100
     app.number_input(key="p_superw_GLSTOCK__0").set_value(60.0)
     app.number_input(key="p_superw_COMM__0").set_value(40.0)
+    app.multiselect(key="tickers__0").select("BND")  # a sixth ticker, held by nobody
     app.number_input(key="j_outside_value__0").set_value(50000.0)
     app.session_state["one_retired__0"] = "amount"
     app.run()
@@ -440,6 +453,11 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     app.session_state["page"] = "Paths"
     app.run()
     first = app.get("vega_lite_chart")[0].proto.spec
+    # The markets table has a row for every portfolio and ticker, more than it shows before it scrolls.
+    lines = ["Combined portfolio", "Outside super portfolio", "Inside super · Alex", "Inside super · Sam",
+             "USLCAP3x", "ITT3x", "GOLDPM2x", "COMM", "GLSTOCK", "BND"]
+    assert not app.exception and app.dataframe[0].value["Series"].tolist() == lines
+    assert any("% outside super, " in text.value and "% inside super · Alex and " in text.value for text in app.markdown)
     # The boxes are the couple's until one of the two is picked, and the choice holds when the group or path changes.
     boxes = lambda: {metric.label: metric.value for metric in app.metric}
     assert "Average spending per retired year" in boxes() and "Retires at age" not in boxes()
@@ -457,6 +475,7 @@ def test_app_plans_and_shows_a_couple(tmp_path, monkeypatch, processed_fixture):
     picker = app.selectbox(key="ledger_path__0")
     picker.set_value(picker.options[1]).run()
     assert not app.exception and boxes()["Retires at age"] == "60" and "Super at retirement" in boxes()
+    assert app.dataframe[0].value["Series"].tolist() == lines
     app.session_state["boxes_owner__0"] = "couple"
     for tab, widget in (("Transfers between accounts", "moves_owner__0"), ("Year by year", "yearly_person__0"), ("Event log", None)):
         app.session_state["path_tabs__0"] = tab

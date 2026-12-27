@@ -270,6 +270,13 @@ wealth target each with two strategies, one earner, both already retired, and on
 part-owned property and an October start. The first run showed one person's median investments above the household's whole
 wealth: each person's own columns were not converted to today's dollars. They now are, and a test compares every column.
 
+**Many portfolios and tickers.** On 27 December 2026 the user's Paths page stopped with an error. Its table of markets shows
+every portfolio before it scrolls, and with four or more portfolios (the combined one included) and six or more tickers the
+height it asked for was a NumPy number, which Streamlit refuses. The tests' couple had five tickers, one too few to show it. A
+table's height is now always a plain number, and the app test's couple has six tickers. Two invented couples with a different mix
+in every account and ten tickers were then taken through every page, one of them comparing portfolios: names were cut short in that
+table and in the legends of the Markets page's histograms, and both now fit.
+
 ## Reproducibility
 
 The market draws are the single plan's: path *k* has the same days whether the plan is for one person or two, and for every
@@ -291,4 +298,4 @@ person's portfolio on it. Files name people by place, so results do not depend o
 - 2026-12-24: first version, with the implementation.
 - 2026-12-26: the home loan's offset account in the order of paying (ADR 0074); wealth by person and account (ADR 0075); an
   offset account on an investment property's loan (ADR 0076); outside investments at retirement among each person's figures.
-- 2026-12-27: each person's figures in the boxes on the Paths page.
+- 2026-12-27: each person's figures in the boxes on the Paths page; the Paths page's table with many portfolios and tickers.
