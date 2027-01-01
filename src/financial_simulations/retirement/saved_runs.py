@@ -16,7 +16,8 @@ A saved run is one folder per plan name, ``output/saved_runs/<plan-name>/``; sav
 | ``portfolios/<name>/`` | Each other compared portfolio (ADR 0064): its ``portfolio_*.parquet`` and ``strategies/`` |
 
 Everything is stored as computed: opening a saved run re-derives nothing that the run itself summarised, so the
-results are those of the code and data that produced them, which ``run.json`` records.
+results are those of the code and data that produced them, which ``run.json`` records. Only the plan is completed: the
+settings added since it was saved take the values an older plan file gets, which leave its results as they were.
 """
 
 from dataclasses import replace
@@ -34,7 +35,7 @@ from financial_simulations.data.plan_markets import PlanMarketData
 from financial_simulations.markets.path import MarketPath
 from financial_simulations.retirement.analysis import PortfolioAnalysis
 from financial_simulations.retirement.ledger_store import LedgerStore, ledger_parts, store_all_ledgers, write_ledgers
-from financial_simulations.retirement.plan import plan_to_toml, portfolio_plan, slug
+from financial_simulations.retirement.plan import normalize_plan, plan_to_toml, portfolio_plan, slug
 from financial_simulations.retirement.run_plan import PlanRun
 from financial_simulations.runner import code_manifest
 
@@ -224,7 +225,7 @@ def load_run(folder: str | Path) -> PlanRun:
     """
     folder = Path(folder)
     manifest = _manifest(folder)
-    plan = manifest["plan"]
+    plan = normalize_plan(manifest["plan"])  # an earlier version's lacks the settings added since, which the pages read
     returns = _read(folder / "market_returns.parquet")
     with np.load(folder / "portfolio_draws.npz") as stored:  # closed at once, so the folder can be replaced later
         draws = {name: stored[name] for name in stored.files}

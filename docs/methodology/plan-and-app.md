@@ -468,8 +468,9 @@ per strategy per plan year for the results, plus about 21 kB per path per strate
 Opening a saved run loads its plan and results together; nothing the run summarised is recalculated. The Paths page
 reads a path's ledger from the saved ledgers when present, otherwise re-runs it from the saved market and draws, so
 it is the ledger the run summarised. The plan editor gets a copy of the opened plan, so edits never change the
-opened results' plan. If the model's Python source has changed since the save, the menu says the
-results are those of the saving code. Saves are written to a hidden partial folder and swapped with the
+opened results' plan. A plan saved by an earlier version is completed with the settings added since, at the values an
+older plan file gets, which leave its results as they were. If the model's Python source has changed since the save, the
+menu says the results are those of the saving code. Saves are written to a hidden partial folder and swapped with the
 earlier save only when complete; if that fails, the earlier save is put back.
 
 **Inflation.** Results are in today's dollars, the dollars of the plan's
@@ -1160,4 +1161,5 @@ requested end as the ledger's accounting end (ADR 0034). 2026-11-13, the Method 
 (ADR 0072) and workers chosen by the computer's load (ADR 0073). 2026-12-26, import and download as separate
 sections, an app that reads its code once when it starts, an offset account on the home loan (ADR 0074) or an investment
 property's loan (ADR 0076), and a marker for the day of a move into the investment property. 2026-12-27, each person's figures
-in the Paths page's boxes, and dollar axes whose labels tell every tick apart.
+in the Paths page's boxes, and dollar axes whose labels tell every tick apart. 2026-12-31, results saved by an earlier version
+open with their plan completed.

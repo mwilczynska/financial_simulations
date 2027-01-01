@@ -69,6 +69,25 @@ def test_saved_run_opens_with_identical_results_for_every_strategy(tmp_path, com
     assert manifest["strategies"]["fixed"]["full_ledgers"] == 0 and manifest["code"]["python_source_sha256"]
 
 
+def test_a_run_saved_by_an_earlier_version_opens_with_the_settings_added_since(tmp_path, compared_run):
+    """The app's Plan and Method pages read every setting, so one missing from an older plan stopped them."""
+    folder = save_run(compared_run, tmp_path, workers=1)
+    manifest = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    plan = manifest["plan"]
+    plan["schema_version"] = 4  # as saved before couples and offset accounts
+    del plan["partner"], plan["joint"], plan["person"]["name"], plan["investment_property"]["owned_share"]
+    for loan in (plan["mortgage"], plan["investment_property"]):
+        for name in ("offset_balance", "offset_share", "offset_in_retirement"):
+            del loan[name]
+    (folder / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert {rule: run.plan for rule, run in load_run(folder).strategies.items()} == {
+        rule: run.plan for rule, run in compared_run.strategies.items()}
+    plan["schema_version"] = 3  # and before the currency was a choice: every return was in US dollars
+    del plan["market"]["currency"], plan["home"]
+    (folder / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert load_run(folder).plan["market"]["currency"] == "USD"
+
+
 def test_full_ledgers_are_optional_and_equal_the_re_run_ledgers(tmp_path, compared_run):
     run = compared_run
     folder = save_run(run, tmp_path, full_ledgers=True, workers=1)

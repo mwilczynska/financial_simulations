@@ -64,6 +64,8 @@ menu shows the expected size before saving.
 page opens. Nothing summarised by the run is recalculated: the bands and the all-paths wealth table are taken from
 the stored frames exactly as a run takes them. On the Paths page a path's ledger is read from the saved ledgers when
 they exist, otherwise re-run from the saved market history and draws, which gives the ledger the run summarised.
+Since 31 December 2026 the opened plan is completed with the settings added after it was saved, as an older plan file is:
+the Plan and Method pages read every setting, and stopped with an error where one was missing.
 When the model's Python source differs from the saving code (`python_source_sha256` in `run.json`), the menu warns
 that the results are those of the saving code.
 
